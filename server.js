@@ -36,7 +36,7 @@ app.use("/api/whatsapp", whatsappRoutes);
 // Test route
 app.get("/", (req, res) => {
   res.json({
-    message: "Nutrition Automation Backend is running"
+    message: "Holistic Healthnook Backend is running"
   });
 });
 

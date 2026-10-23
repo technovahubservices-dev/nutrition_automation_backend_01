@@ -219,44 +219,66 @@ router.post(
         });
       }
 
-      const cleanedSchedules =
-        schedules.map((item, index) => {
-          const time = String(
-            item.time || ""
-          ).trim();
+      const cleanedSchedules = schedules.map((item, index) => {
+  const time = String(item.time || "").trim();
+  const activity = String(item.activity || "").trim();
+  const message = String(item.message || activity).trim();
 
-          const activity = String(
-            item.activity || ""
-          ).trim();
+  if (!time || !activity || !message) {
+    throw new Error(
+      `Schedule row ${index + 1}: time, activity and message are required`
+    );
+  }
 
-          const message = String(
-            item.message || activity
-          ).trim();
+  let dayMessages;
 
-          if (!time || !activity) {
-            throw new Error(
-              `Schedule row ${index + 1}: time and activity are required`
-            );
-          }
+  if (Array.isArray(item.dayMessages) && item.dayMessages.length > 0) {
+    const seenDays = new Set();
 
-          return {
-            customerId: customer._id,
-            planId: plan._id,
-            time,
-            activity,
-            message,
-            repeat:
-              item.repeat === "once"
-                ? "once"
-                : "daily",
-            whatsappEnabled:
-              item.whatsappEnabled !== false,
-            enabled:
-              item.enabled !== false
-          };
-        });
+    dayMessages = item.dayMessages.map((entry) => {
+      const day = Number(entry.day);
+      const dayMessage = String(entry.message || "").trim();
 
-      /*
+      if (!Number.isInteger(day) || day < 1 || !dayMessage) {
+        throw new Error(`Schedule row ${index + 1}: invalid day-specific message`);
+      }
+
+      if (seenDays.has(day)) {
+        throw new Error(`Schedule row ${index + 1}: duplicate plan day ${day}`);
+      }
+
+      seenDays.add(day);
+      return { day, message: dayMessage };
+    }).sort((a, b) => a.day - b.day);
+  }
+
+  const durationDays =
+    item.durationDays === "" || item.durationDays == null
+      ? undefined
+      : Number(item.durationDays);
+
+  if (
+    durationDays !== undefined &&
+    (!Number.isInteger(durationDays) || durationDays < 1)
+  ) {
+    throw new Error(`Schedule row ${index + 1}: duration must be a positive whole number`);
+  }
+
+  return {
+    customerId: customer._id,
+    planId: plan._id,
+    time,
+    activity,
+    message,
+    ...(dayMessages ? { dayMessages } : {}),
+    repeat: item.repeat === "once" ? "once" : "daily",
+    startDate: item.startDate ? String(item.startDate).trim() : undefined,
+    durationDays,
+    whatsappEnabled: item.whatsappEnabled !== false,
+    enabled: item.enabled !== false
+  };
+});
+/*
        * Activate this plan as the patient's current plan.
        *
        * Disable schedules belonging to older plans for this
@@ -308,5 +330,8 @@ router.post(
 );
 
 module.exports = router;
+
+
+
 
 
