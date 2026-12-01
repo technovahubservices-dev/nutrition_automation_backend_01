@@ -1,0 +1,393 @@
+const assert = require("node:assert/strict");
+const { createHmac } = require("node:crypto");
+const { mkdtempSync, rmSync } = require("node:fs");
+const http = require("node:http");
+const { tmpdir } = require("node:os");
+const { join } = require("node:path");
+const { once } = require("node:events");
+const { before, after, test } = require("node:test");
+const jwt = require("jsonwebtoken");
+const bcrypt = require("bcryptjs");
+const ReminderLog = require("../models/ReminderLog");
+const Customer = require("../models/Customer");
+const Admin = require("../models/Admin");
+const Schedule = require("../models/Schedule");
+const { processSchedules } = require("../services/scheduler");
+const { sendWhatsAppMessage } = require("../services/whatsappService");
+
+const webhookPath = "/api/whatsapp/webhook";
+const sendPath = "/api/whatsapp/send";
+const adminId = "000000000000000000000001";
+const reminderId = "000000000000000000000002";
+const messageId = "wamid.test_1";
+const customerId = "000000000000000000000003";
+const testNumber = "15550102030";
+let server;
+let productionStart;
+
+before(async () => {
+  // Keep dotenv and Multer startup isolated from the checkout and production credentials.
+  const cwd = process.cwd();
+  const scratch = mkdtempSync(join(tmpdir(), "nutricare-test-"));
+  Object.assign(process.env, {
+    DOTENV_CONFIG_QUIET: "true",
+    PORT: "0",
+    MONGODB_URI: "unused-test-uri",
+    JWT_SECRET: "test-jwt-secret",
+    WHATSAPP_SEND_ENABLED: "false",
+    WHATSAPP_TOKEN: "test-meta-token",
+    WHATSAPP_PHONE_NUMBER_ID: "12345",
+    GRAPH_API_VERSION: "v23.0",
+    WHATSAPP_TEMPLATE_NAME: "",
+    WHATSAPP_TEMPLATE_LANGUAGE: "en_GB",
+    WHATSAPP_REMINDER_TEMPLATE_MESSAGE_PARAMETER: "false",
+    WHATSAPP_APP_SECRET: "test-webhook-secret",
+    WHATSAPP_WEBHOOK_VERIFY_TOKEN: "test-verify-token",
+    WHATSAPP_TEST_RECIPIENT_ALLOWLIST: "+1 (555) 010-2030"
+  });
+
+  // The normal server bootstrap runs against stubs. Test HTTP still uses Express.
+  const bootstrapMocks = [
+    ["../config/db", async () => productionStart.push("database")],
+    ["../utils/initAdmin", async () => productionStart.push("admin")]
+  ];
+  const originals = bootstrapMocks.map(([modulePath, replacement]) => {
+    const key = require.resolve(modulePath);
+    require(modulePath);
+    const original = require.cache[key].exports;
+    require.cache[key].exports = replacement;
+    return [key, original];
+  });
+  const scheduler = require("../services/scheduler");
+  const startScheduler = scheduler.startScheduler;
+  scheduler.startScheduler = () => productionStart.push("scheduler");
+  productionStart = [];
+  try {
+    process.chdir(scratch);
+    const { startServer } = require("../server");
+    const indexMock = require("node:test").mock.method(ReminderLog, "createIndexes", async () => {
+      productionStart.push("indexes");
+    });
+    try {
+      process.env.WHATSAPP_SEND_ENABLED = "true";
+      server = await startServer();
+      await once(server, "listening");
+    } finally {
+      process.env.WHATSAPP_SEND_ENABLED = "false";
+      indexMock.mock.restore();
+    }
+  } finally {
+    scheduler.startScheduler = startScheduler;
+    for (const [key, original] of originals) require.cache[key].exports = original;
+    process.chdir(cwd);
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+after(async () => {
+  if (server) await new Promise(resolve => server.close(resolve));
+});
+
+function request(method, path, { body, authorization, signature } = {}) {
+  const headers = {};
+  if (body) Object.assign(headers, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) });
+  if (authorization) headers.Authorization = authorization;
+  if (signature) headers["X-Hub-Signature-256"] = signature;
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port: server.address().port, method, path, headers }, res => {
+      let text = "";
+      res.setEncoding("utf8");
+      res.on("data", chunk => { text += chunk; });
+      res.on("end", () => resolve({ status: res.statusCode, text }));
+    });
+    req.on("error", reject);
+    req.end(body);
+  });
+}
+
+function adminAuthorization() {
+  return "Bearer " + jwt.sign({ adminId, role: "admin" }, process.env.JWT_SECRET);
+}
+
+function signatureFor(body) {
+  return "sha256=" + createHmac("sha256", process.env.WHATSAPP_APP_SECRET).update(body).digest("hex");
+}
+
+function statusBody(statuses, phone = "12345") {
+  return JSON.stringify({
+    object: "whatsapp_business_account",
+    entry: [{ changes: [{ field: "messages", value: { metadata: { phone_number_id: phone }, statuses } }] }]
+  }, null, 2);
+}
+
+function callback(status, timestamp, id = messageId, extra = {}) {
+  return { id, status, timestamp: String(timestamp), ...extra };
+}
+
+function postStatuses(statuses, phone) {
+  const body = statusBody(statuses, phone);
+  return request("POST", webhookPath, { body, signature: signatureFor(body) });
+}
+
+// Test the actual Mongo update rules against staged reminder records without a live database.
+function mockReminderUpdates(t, rows) {
+  function matches(row, filter) {
+    if (filter.$or) return filter.$or.some(branch => matches(row, branch));
+    return Object.entries(filter).every(([key, expected]) => {
+      if (key === "_id") return row._id === String(expected);
+      if (expected?.$type === "date") return row[key] instanceof Date;
+      return (row[key] ?? null) === expected;
+    });
+  }
+
+  function evaluate(expression, original) {
+    if (expression === "$$REMOVE") return undefined;
+    if (typeof expression === "string" && expression.startsWith("$")) return original[expression.slice(1)];
+    if (expression === null || typeof expression !== "object" || expression instanceof Date) return expression;
+    const [operator, argument] = Object.entries(expression)[0];
+    switch (operator) {
+      case "$literal": return argument;
+      case "$cond": return evaluate(evaluate(argument[0], original) ? argument[1] : argument[2], original);
+      case "$in": return argument[1].includes(evaluate(argument[0], original));
+      case "$ifNull": return evaluate(argument[0], original) ?? evaluate(argument[1], original);
+      case "$min": return argument.map(value => evaluate(value, original)).reduce((a, b) => a <= b ? a : b);
+      default: throw Error("Unexpected Mongo update operator " + operator);
+    }
+  }
+
+  return t.mock.method(ReminderLog, "bulkWrite", async (operations, options) => {
+    assert.equal(options.ordered, false);
+    for (const { updateOne: { filter, update, timestamps } } of operations) {
+      assert.equal(timestamps, false);
+      const row = rows.find(item => matches(item, filter));
+      if (!row) continue;
+      const original = { ...row };
+      for (const [field, expression] of Object.entries(update[0].$set)) {
+        const value = evaluate(expression, original);
+        if (value === undefined) delete row[field];
+        else row[field] = value;
+      }
+    }
+  });
+}
+
+test("production bootstrap verifies indexes before starting the existing scheduler", async () => {
+  assert.deepEqual(productionStart, ["database", "admin", "indexes", "scheduler"]);
+  assert.equal((await request("GET", "/")).status, 200);
+});
+
+test("webhook verifies the exact challenge and rejects an incorrect token", async () => {
+  const challenge = "123456";
+  const base = webhookPath + "?hub.mode=subscribe&hub.challenge=" + challenge + "&hub.verify_token=";
+  assert.deepEqual(await request("GET", base + "test-verify-token"), { status: 200, text: challenge });
+  assert.equal((await request("GET", base + "wrong")).status, 403);
+});
+
+test("webhook rejects missing, invalid and changed-body signatures", async t => {
+  const writes = mockReminderUpdates(t, []);
+  const body = statusBody([callback("delivered", 100)]);
+  assert.equal((await request("POST", webhookPath, { body })).status, 403);
+  assert.equal((await request("POST", webhookPath, { body, signature: "sha256=" + "0".repeat(64) })).status, 403);
+  assert.equal((await request("POST", webhookPath, { body: body + " ", signature: signatureFor(body) })).status, 403);
+  assert.equal(writes.mock.callCount(), 0);
+});
+
+test("valid signed webhook matches message IDs and records duplicate and out-of-order statuses safely", async t => {
+  const row = { whatsappMessageId: messageId, status: "sent" };
+  const other = { whatsappMessageId: "wamid.other", status: "pending" };
+  mockReminderUpdates(t, [row, other]);
+  assert.equal((await postStatuses([callback("delivered", 300)])).status, 200);
+  assert.equal(row.status, "delivered");
+  assert.equal((await postStatuses([callback("read", 400)])).status, 200);
+  const read = { ...row };
+  assert.equal((await postStatuses([callback("read", 400), callback("delivered", 300)])).status, 200);
+  assert.deepEqual(row, read);
+  assert.equal((await postStatuses([callback("sent", 200), callback("failed", 250, messageId, {
+    errors: [{ message: "private provider text" }]
+  }), callback("read", 450, "wamid.unknown")])).status, 200);
+  assert.equal((await postStatuses([callback("read", 450, other.whatsappMessageId)], "999")).status, 200);
+  assert.equal(row.status, "read");
+  assert.equal(+row.sentAt, 200000);
+  assert.equal(+row.deliveredAt, 300000);
+  assert.equal(+row.readAt, 400000);
+  assert.equal(+row.failedAt, 250000);
+  assert.equal(row.failureReason, undefined);
+  assert.equal(other.status, "pending");
+});
+
+test("webhook failure is sanitized, and a signed early callback can bind an attempted reminder", async t => {
+  const row = { _id: reminderId, whatsappAttemptedAt: new Date(), status: "pending" };
+  const legacy = { _id: customerId, status: "pending" };
+  mockReminderUpdates(t, [row, legacy]);
+  const callbackData = { biz_opaque_callback_data: "nutricare-reminder:" + reminderId };
+  assert.equal((await postStatuses([
+    callback("failed", 210, messageId, { ...callbackData, errors: [{ message: "private provider text" }] }),
+    callback("read", 300, "wamid.legacy", { biz_opaque_callback_data: "nutricare-reminder:" + customerId })
+  ])).status, 200);
+  assert.equal(row.whatsappMessageId, messageId);
+  assert.equal(row.status, "failed");
+  assert.equal(row.failureReason, "Meta reported a WhatsApp delivery failure.");
+  await postStatuses([callback("sent", 200)]);
+  assert.equal(row.status, "failed");
+  await postStatuses([callback("delivered", 220)]);
+  assert.equal(row.status, "delivered");
+  assert.equal(row.failureReason, undefined);
+  assert.equal(legacy.status, "pending");
+  assert.equal(legacy.whatsappMessageId, undefined);
+});
+
+test("webhook asks Meta to retry if the database write fails", async t => {
+  t.mock.method(ReminderLog, "bulkWrite", async () => { throw Error("private database details"); });
+  const response = await postStatuses([callback("delivered", 300)]);
+  assert.equal(response.status, 503);
+  assert.doesNotMatch(response.text, /private/);
+});
+
+test("sender defaults to disabled and performs no provider call", async t => {
+  const fetch = t.mock.method(global, "fetch", () => { throw Error("Unexpected provider call"); });
+  const previous = process.env.WHATSAPP_SEND_ENABLED;
+  delete process.env.WHATSAPP_SEND_ENABLED;
+  try {
+    await assert.rejects(sendWhatsAppMessage({ sendNumber: testNumber, message: "test" }), { code: "disabled" });
+    assert.equal(fetch.mock.callCount(), 0);
+  } finally {
+    process.env.WHATSAPP_SEND_ENABLED = previous;
+  }
+});
+
+test("manual send requires a current active admin and an allowlisted recipient", async t => {
+  const exists = t.mock.method(Admin, "exists", async () => null);
+  const fetch = t.mock.method(global, "fetch", async () => new Response(JSON.stringify({
+    messages: [{ id: messageId }], contacts: [{ input: "private recipient data" }]
+  }), { status: 200 }));
+  const authorization = adminAuthorization();
+  const body = JSON.stringify({ sendNumber: "+1 (555) 010-2030", message: "test" });
+  assert.equal((await request("POST", sendPath, { body })).status, 401);
+  assert.equal((await request("POST", sendPath, { body, authorization })).status, 403);
+  exists.mock.mockImplementation(async () => ({ _id: adminId }));
+  const forbiddenBody = JSON.stringify({ sendNumber: "15550102031", message: "test" });
+  assert.equal((await request("POST", sendPath, { body: forbiddenBody, authorization })).status, 403);
+  assert.equal((await request("POST", sendPath, { body, authorization })).status, 503);
+  assert.equal(fetch.mock.callCount(), 0);
+
+  process.env.WHATSAPP_SEND_ENABLED = "true";
+  try {
+    const response = await request("POST", sendPath, { body, authorization });
+    assert.equal(response.status, 200);
+    assert.deepEqual(JSON.parse(response.text), { success: true, whatsappMessageId: messageId });
+    assert.equal(fetch.mock.callCount(), 1);
+  } finally {
+    process.env.WHATSAPP_SEND_ENABLED = "false";
+  }
+});
+
+test("sender honors template language precedence and emits only sanitized errors", async t => {
+  process.env.WHATSAPP_SEND_ENABLED = "true";
+  process.env.WHATSAPP_TEMPLATE_NAME = "sample_template";
+  let upstreamStatus = 200;
+  const sent = [];
+  t.mock.method(global, "fetch", async (_, options) => {
+    assert.ok(options.signal instanceof AbortSignal);
+    sent.push(JSON.parse(options.body));
+    return Response.json({ messages: [{ id: messageId }], error: { message: "private Meta details" } }, { status: upstreamStatus });
+  });
+  try {
+    assert.deepEqual(await sendWhatsAppMessage({ sendNumber: testNumber }), { whatsappMessageId: messageId });
+    await sendWhatsAppMessage({ sendNumber: testNumber, templateLanguage: "en_US" });
+    assert.deepEqual(sent.map(item => item.template.language.code), ["en_GB", "en_US"]);
+    upstreamStatus = 400;
+    await assert.rejects(sendWhatsAppMessage({ sendNumber: testNumber }), {
+      code: "rejected", ambiguous: false, message: "Meta rejected the WhatsApp message."
+    });
+    upstreamStatus = 502;
+    await assert.rejects(sendWhatsAppMessage({ sendNumber: testNumber }), { code: "unconfirmed", ambiguous: true });
+  } finally {
+    process.env.WHATSAPP_SEND_ENABLED = "false";
+    process.env.WHATSAPP_TEMPLATE_NAME = "";
+  }
+});
+
+test("scheduler preserves plan-day text, honors opt-in, and deduplicates legacy and ambiguous attempts", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-01T03:30:00.000Z") });
+  const schedule = {
+    _id: "current",
+    customerId: { _id: customerId, active: true, whatsappOptIn: true, whatsappNumber: testNumber, timezone: "Asia/Kolkata" },
+    time: "09:00 AM", startDate: "2026-11-30", durationDays: 3, message: "base",
+    dayMessages: [{ day: 2, message: "Second day reminder" }]
+  };
+  t.mock.method(Schedule, "find", () => ({
+    populate: async () => [
+      { ...schedule, _id: "no-consent", customerId: { ...schedule.customerId, whatsappOptIn: undefined } },
+      { ...schedule, _id: "off", whatsappEnabled: false },
+      { ...schedule, _id: "later", time: "10:00 AM" },
+      { ...schedule, _id: "legacy" },
+      { ...schedule, _id: "rejected" },
+      schedule
+    ]
+  }));
+  const insertions = new Set(["legacy"]);
+  t.mock.method(ReminderLog, "create", async ({ scheduleId, dateKey }) => {
+    assert.equal(dateKey, "2026-12-01");
+    if (insertions.has(scheduleId)) throw Object.assign(Error("duplicate"), { code: 11000 });
+    insertions.add(scheduleId);
+    return { _id: reminderId };
+  });
+  const writes = t.mock.method(ReminderLog, "updateOne", async () => {});
+  const statusWrites = mockReminderUpdates(t, []);
+  const fetch = t.mock.method(global, "fetch", async (_, { body }) => {
+    const payload = JSON.parse(body);
+    assert.equal(payload.text.body, "Second day reminder");
+    assert.equal(payload.biz_opaque_callback_data, "nutricare-reminder:" + reminderId);
+    if (fetch.mock.callCount() === 1) return new Response(null, { status: 400 });
+    throw Error("timeout with private details");
+  });
+
+  await processSchedules();
+  assert.equal(fetch.mock.callCount(), 0);
+  process.env.WHATSAPP_SEND_ENABLED = "true";
+  try {
+    await processSchedules();
+    await processSchedules();
+    assert.deepEqual([...insertions], ["legacy", "rejected", "current"]);
+    assert.equal(fetch.mock.callCount(), 2);
+    assert.equal(statusWrites.mock.callCount(), 0);
+    assert.equal(writes.mock.callCount(), 1);
+    assert.equal(writes.mock.calls[0].arguments[1].$set.status, "failed");
+    assert.equal(writes.mock.calls[0].arguments[1].$set.failureReason, "Meta rejected the WhatsApp message.");
+    assert.deepEqual(ReminderLog.schema.indexes()[0][0], { scheduleId: 1, dateKey: 1 });
+    assert.equal(ReminderLog.schema.indexes()[0][1].unique, true);
+  } finally {
+    process.env.WHATSAPP_SEND_ENABLED = "false";
+  }
+});
+
+test("customer creation, admin login, and reminder read remain available while writes are provider-owned", async t => {
+  const authorization = adminAuthorization();
+  assert.equal((await request("POST", "/api/auth/register", { body: "{}" })).status, 401);
+  const passwordHash = await bcrypt.hash("dummy-password", 4);
+  t.mock.method(Admin, "findOne", async () => ({
+    _id: adminId, role: "admin", name: "Admin", active: true, passwordHash
+  }));
+  const login = await request("POST", "/api/auth/login", {
+    body: JSON.stringify({ email: "test@example.invalid", password: "dummy-password" })
+  });
+  assert.equal(login.status, 200);
+  assert.equal(jwt.verify(JSON.parse(login.text).token, process.env.JWT_SECRET).adminId, adminId);
+
+  const fetch = t.mock.method(global, "fetch", async () => { throw Error("Unexpected send"); });
+  t.mock.method(Customer, "create", async input => new Customer(input));
+  const customer = await request("POST", "/api/customers", {
+    authorization, body: JSON.stringify({ name: "Patient", phone: testNumber, whatsappNumber: testNumber })
+  });
+  assert.equal(customer.status, 201);
+  assert.equal(JSON.parse(customer.text).customer.whatsappOptIn, false);
+  assert.equal(fetch.mock.callCount(), 0);
+
+  t.mock.method(ReminderLog, "findById", () => ({
+    select: () => ({ populate() { return this; }, then(resolve) { resolve({ status: "sent" }); } })
+  }));
+  assert.equal((await request("GET", "/api/reminders/" + reminderId, { authorization })).status, 200);
+  assert.equal((await request("PUT", "/api/reminders/" + reminderId, {
+    authorization, body: '{"status":"read"}'
+  })).status, 404);
+});

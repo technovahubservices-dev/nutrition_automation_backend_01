@@ -13,11 +13,12 @@ router.get("/customer/:customerId", async (req, res) => {
       return res.status(400).json({ message: "Invalid customer ID" });
     }
     const reminders = await ReminderLog.find({ customerId })
+      .select("-error")
       .populate("scheduleId")
       .sort({ triggeredAt: -1 });
     return res.json(reminders);
   } catch (error) {
-    return res.status(500).json({ message: "Failed to get reminders", error: error.message });
+    return res.status(500).json({ message: "Failed to get reminders" });
   }
 });
 
@@ -28,34 +29,13 @@ router.get("/:id", async (req, res) => {
       return res.status(400).json({ message: "Invalid reminder ID" });
     }
     const reminder = await ReminderLog.findById(id)
+      .select("-error")
       .populate("scheduleId")
       .populate("customerId");
     if (!reminder) return res.status(404).json({ message: "Reminder not found" });
     return res.json(reminder);
   } catch (error) {
-    return res.status(500).json({ message: "Failed to get reminder", error: error.message });
-  }
-});
-
-router.put("/:id", async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { status } = req.body || {};
-    if (!mongoose.Types.ObjectId.isValid(id)) {
-      return res.status(400).json({ message: "Invalid reminder ID" });
-    }
-    if (!["pending", "sent", "failed"].includes(status)) {
-      return res.status(400).json({ message: "Invalid reminder status" });
-    }
-    const reminder = await ReminderLog.findByIdAndUpdate(
-      id,
-      { status },
-      { new: true, runValidators: true }
-    );
-    if (!reminder) return res.status(404).json({ message: "Reminder not found" });
-    return res.json({ message: "Reminder status updated successfully", reminder });
-  } catch (error) {
-    return res.status(500).json({ message: "Failed to update reminder status", error: error.message });
+    return res.status(500).json({ message: "Failed to get reminder" });
   }
 });
 

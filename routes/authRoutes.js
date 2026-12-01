@@ -4,11 +4,12 @@ const jwt = require("jsonwebtoken");
 
 const Admin = require("../models/Admin");
 const authMiddleware = require("../middleware/authMiddleware");
+const requireActiveAdmin = require("../middleware/requireActiveAdmin");
 
 const router = express.Router();
 
 // Admin registration
-router.post("/register", async (req, res) => {
+router.post("/register", authMiddleware, requireActiveAdmin, async (req, res) => {
   try {
     const {
       name,
@@ -64,8 +65,7 @@ router.post("/register", async (req, res) => {
     });
   } catch (error) {
     res.status(500).json({
-      message: "Admin registration failed",
-      error: error.message
+      message: "Admin registration failed"
     });
   }
 });

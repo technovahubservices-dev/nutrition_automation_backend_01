@@ -19,7 +19,7 @@ const reminderLogSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ["pending", "sent", "failed"],
+      enum: ["pending", "sent", "delivered", "read", "failed"],
       default: "pending",
       required: true,
     },
@@ -31,6 +31,12 @@ const reminderLogSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+    whatsappAttemptedAt: Date,
+    sentAt: Date,
+    deliveredAt: Date,
+    readAt: Date,
+    failedAt: Date,
+    failureReason: String,
     error: {
       type: String,
       default: null,
@@ -40,5 +46,61 @@ const reminderLogSchema = new mongoose.Schema(
 );
 
 reminderLogSchema.index({ scheduleId: 1, dateKey: 1 }, { unique: true });
+
+
+reminderLogSchema.index({ whatsappMessageId: 1 }, {
+  partialFilterExpression: { whatsappMessageId: { $type: "string" } }
+});
+
+const transitions = {
+  sent: ["pending"],
+  delivered: ["pending", "sent", "failed"],
+  read: ["pending", "sent", "failed", "delivered"],
+  failed: ["pending", "sent"]
+};
+
+reminderLogSchema.statics.recordProviderStatuses = async function (events) {
+  if (!events.length) return;
+
+  const operations = events.map(({ whatsappMessageId, status, at, callbackData, failureReason }) => {
+    const idFilter = { whatsappMessageId };
+    const reminderId = /^nutricare-reminder:([0-9a-f]{24})$/.exec(
+      typeof callbackData === "string" ? callbackData : ""
+    )?.[1];
+    // Signed callbacks may arrive before the send response, or after the request timed out.
+    const filter = reminderId
+      ? {
+          $or: [
+            idFilter,
+            {
+              _id: new mongoose.Types.ObjectId(reminderId),
+              whatsappMessageId: null,
+              whatsappAttemptedAt: { $type: "date" }
+            }
+          ]
+        }
+      : idFilter;
+    const canAdvance = { $in: ["$status", transitions[status]] };
+    const timestampField = status + "At";
+    const changes = {
+      whatsappMessageId: { $literal: whatsappMessageId },
+      status: { $cond: [canAdvance, status, "$status"] },
+      [timestampField]: {
+        $min: [{ $ifNull: ["$" + timestampField, at] }, at]
+      }
+    };
+    if (status === "failed") {
+      changes.failureReason = {
+        $cond: [canAdvance, { $literal: failureReason }, "$failureReason"]
+      };
+    } else if (status === "delivered" || status === "read") {
+      changes.failureReason = "$$REMOVE";
+    }
+
+    return { updateOne: { filter, update: [{ $set: changes }], timestamps: false } };
+  });
+
+  await this.bulkWrite(operations, { ordered: false });
+};
 
 module.exports = mongoose.model("ReminderLog", reminderLogSchema);

@@ -1,7 +1,11 @@
 ﻿const cron = require("node-cron");
 const Schedule = require("../models/Schedule");
 const ReminderLog = require("../models/ReminderLog");
-const { sendWhatsAppMessage } = require("./whatsappService");
+const {
+  isWhatsAppSendEnabled,
+  sendWhatsAppMessage,
+  WhatsAppSendError
+} = require("./whatsappService");
 const {
   parseScheduleTime,
   getCurrentTimeInTimezone
@@ -70,42 +74,31 @@ const getMessageForScheduleDay = (schedule, localDateKey) => {
 };
 
 const processSchedules = async () => {
-  if (schedulerRunning) return;
+  if (schedulerRunning || !isWhatsAppSendEnabled()) return;
   schedulerRunning = true;
+  const tickTime = new Date();
 
   try {
     const schedules = await Schedule.find({ enabled: true })
-      .populate("customerId", "name phone whatsappNumber timezone active");
+      .populate("customerId", "phone whatsappNumber timezone active whatsappOptIn");
 
     for (const schedule of schedules) {
       try {
         const customer = schedule.customerId;
-        if (!customer || !customer.active) continue;
+        if (!customer?.active || customer.whatsappOptIn !== true) continue;
         if (schedule.whatsappEnabled === false) continue;
 
         const sendNumber = customer.whatsappNumber || customer.phone;
-        if (!sendNumber) {
-          console.warn(
-            `[REMINDER SKIPPED] No phone number for customer ${customer._id}`
-          );
-          continue;
-        }
+        if (!sendNumber) continue;
 
         const timezone = customer.timezone || "Asia/Kolkata";
-        const current = getCurrentTimeInTimezone(timezone);
+        const current = getCurrentTimeInTimezone(timezone, tickTime);
 
         if (!isWithinScheduleDates(schedule, current.dateKey)) continue;
 
         const message = getMessageForScheduleDay(schedule, current.dateKey);
 
-        if (!message) {
-          console.warn(
-            `[REMINDER SKIPPED] No message for plan day ` +
-            `${getPlanDay(schedule.startDate, current.dateKey)} ` +
-            `on schedule ${schedule._id}`
-          );
-          continue;
-        }
+        if (!message) continue;
 
         const scheduled = parseScheduleTime(schedule.time);
         const targetSeconds =
@@ -130,47 +123,50 @@ const processSchedules = async () => {
             scheduleId: schedule._id,
             customerId: customer._id,
             dateKey: current.dateKey,
-            status: "pending"
+            status: "pending",
+            whatsappAttemptedAt: new Date()
           });
         } catch (error) {
           if (error.code === 11000) continue;
           throw error;
         }
 
+
+        const callbackData = "nutricare-reminder:" + reminder._id;
+        let result;
         try {
-          const result = await sendWhatsAppMessage({
+          result = await sendWhatsAppMessage({
             sendNumber,
-            message
+            message,
+            // Static templates keep their current payload. Dynamic templates can use the plan-day text.
+            templateVariables: process.env.WHATSAPP_REMINDER_TEMPLATE_MESSAGE_PARAMETER === "true"
+              ? [message] : undefined,
+            callbackData
           });
-
-          reminder.status = "sent";
-          reminder.triggeredAt = new Date();
-          reminder.whatsappMessageId = result?.messages?.[0]?.id || null;
-          await reminder.save();
-
-          console.log(
-            `[REMINDER SENT] ${customer.name} | ${current.dateKey} | ` +
-            `${schedule.time} | ${schedule.activity}`
-          );
-        } catch (sendError) {
-          reminder.status = "failed";
-          reminder.error = String(sendError.message || sendError).slice(0, 1000);
-          await reminder.save();
-
-          console.error(
-            `[WHATSAPP SEND FAILED] Schedule ${schedule._id}:`,
-            sendError.message
-          );
+        } catch (error) {
+          // A pending row still holds the unique occurrence after an unconfirmed send.
+          if (error instanceof WhatsAppSendError && !error.ambiguous) {
+            await ReminderLog.updateOne(
+              { _id: reminder._id, status: "pending", whatsappMessageId: null },
+              { $set: { status: "failed", failedAt: new Date(), failureReason: error.message } }
+            );
+          }
+          console.warn("[Scheduler] WhatsApp send did not complete with a confirmed message ID.");
+          continue;
         }
-      } catch (scheduleError) {
-        console.error(
-          `[SCHEDULER ERROR] Schedule ${schedule._id}:`,
-          scheduleError.message
-        );
+
+        await ReminderLog.recordProviderStatuses([{
+          status: "sent",
+          at: new Date(),
+          whatsappMessageId: result.whatsappMessageId,
+          callbackData
+        }]);
+      } catch {
+        console.error("[Scheduler] Reminder processing failed.");
       }
     }
-  } catch (error) {
-    console.error("[SCHEDULER ERROR]", error.message);
+  } catch {
+    console.error("[Scheduler] Could not load enabled schedules.");
   } finally {
     schedulerRunning = false;
   }

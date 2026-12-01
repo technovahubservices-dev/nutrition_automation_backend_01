@@ -69,8 +69,7 @@
   return { hour, minute, second };
 };
 
-const getCurrentTimeInTimezone = (timezone) => {
-  const now = new Date();
+const getCurrentTimeInTimezone = (timezone, now = new Date()) => {
   const values = {};
 
   const formatter = new Intl.DateTimeFormat("en-GB", {

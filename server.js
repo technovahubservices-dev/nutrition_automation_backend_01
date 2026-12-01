@@ -13,6 +13,9 @@ const scheduleRoutes = require("./routes/scheduleRoutes");
 const reminderRoutes = require("./routes/reminderRoutes");
 const authRoutes = require("./routes/authRoutes");
 const whatsappRoutes = require("./routes/whatsapproutes");
+const whatsappWebhookRoutes = require("./routes/whatsappWebhookRoutes");
+const ReminderLog = require("./models/ReminderLog");
+const { isWhatsAppSendEnabled } = require("./services/whatsappService");
 
 const { startScheduler } = require("./services/scheduler");
 
@@ -22,6 +25,7 @@ const PORT = process.env.PORT || 5000;
 
 // Middleware
 app.use(cors());
+app.use("/api/whatsapp/webhook", whatsappWebhookRoutes);
 app.use(express.json());
 
 // Routes
@@ -44,17 +48,22 @@ const startServer = async () => {
   try {
     await connectDB();
     await initializeAdmin();
+    if (isWhatsAppSendEnabled()) await ReminderLog.createIndexes();
 
-    app.listen(PORT, () => {
+    return app.listen(PORT, () => {
       console.log(`Server running on http://localhost:${PORT}`);
 
       startScheduler();
     });
-  } catch (error) {
-    console.error("Server startup failed:", error.message);
-    process.exit(1);
+  } catch {
+    console.error("Server startup failed.");
+    process.exitCode = 1;
+    // A failed index check must not leave an enabled sender running.
+    await ReminderLog.db.close().catch(() => {});
   }
 };
 
-startServer();
+if (require.main === module) startServer();
+
+module.exports = { app, startServer };
 

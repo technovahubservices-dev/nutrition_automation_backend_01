@@ -3,7 +3,11 @@ const mongoose = require("mongoose");
 
 const Customer = require("../models/Customer");
 const authMiddleware = require("../middleware/authMiddleware");
-const { sendWhatsAppMessage } = require("../services/whatsappService");
+const {
+  isWhatsAppSendEnabled,
+  sendWhatsAppMessage,
+  WhatsAppSendError
+} = require("../services/whatsappService");
 
 const router = express.Router();
 
@@ -15,48 +19,27 @@ router.post("/", async (req, res) => {
   try {
     const customer = await Customer.create(req.body);
 
-    const whatsappToken = String(
-      process.env.WHATSAPP_TOKEN || ""
-    ).trim();
 
-    const whatsappPhoneNumberId = String(
-      process.env.WHATSAPP_PHONE_NUMBER_ID || ""
-    ).trim();
-
-    const whatsappConfigured =
-      whatsappToken &&
-      whatsappPhoneNumberId &&
-      !whatsappToken.includes("PASTE_YOUR_") &&
-      !whatsappPhoneNumberId.includes("PASTE_YOUR_");
-
+    const optedIn = customer.active && customer.whatsappOptIn === true;
     let whatsappResult = {
       sent: false,
       skipped: true,
-      reason: "WhatsApp is not configured"
+      reason: optedIn ? "WhatsApp sending is disabled." : "Customer has not opted in to WhatsApp."
     };
 
-    if (whatsappConfigured && customer.whatsappNumber) {
+    if (optedIn && isWhatsAppSendEnabled()) {
       try {
-        const data = await sendWhatsAppMessage({
+        const { whatsappMessageId } = await sendWhatsAppMessage({
           sendNumber: customer.whatsappNumber,
-          message: `Hello ${customer.name}, welcome to NutriCare Automation.`
+          message: "Hello " + customer.name + ", welcome to NutriCare Automation."
         });
-
-        whatsappResult = {
-          sent: true,
-          skipped: false,
-          messageId: data?.messages?.[0]?.id || null
-        };
-      } catch (whatsappError) {
-        console.error(
-          "[WhatsApp] Customer message failed:",
-          whatsappError.message
-        );
-
+        whatsappResult = { sent: true, skipped: false, messageId: whatsappMessageId };
+      } catch (error) {
         whatsappResult = {
           sent: false,
-          skipped: false,
-          reason: whatsappError.message
+          skipped: error instanceof WhatsAppSendError
+            && ["disabled", "configuration"].includes(error.code),
+          reason: error instanceof WhatsAppSendError ? error.message : "WhatsApp send failed."
         };
       }
     }
