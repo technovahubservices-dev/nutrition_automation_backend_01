@@ -30,7 +30,7 @@ router.post("/send", authMiddleware, requireActiveAdmin, async (req, res) => {
 
   try {
     const result = await sendWhatsAppMessage({
-      sendNumber: recipient, message, templateName, templateLanguage, templateVariables
+      sendNumber: recipient, templateName, templateLanguage, templateVariables
     });
     return res.json({ success: true, whatsappMessageId: result.whatsappMessageId });
   } catch (error) {

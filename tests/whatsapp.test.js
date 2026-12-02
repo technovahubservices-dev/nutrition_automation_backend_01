@@ -35,6 +35,7 @@ before(async () => {
     MONGODB_URI: "unused-test-uri",
     JWT_SECRET: "test-jwt-secret",
     WHATSAPP_SEND_ENABLED: "false",
+    WHATSAPP_WELCOME_ENABLED: "false",
     WHATSAPP_TOKEN: "test-meta-token",
     WHATSAPP_PHONE_NUMBER_ID: "12345",
     GRAPH_API_VERSION: "v23.0",
@@ -327,14 +328,44 @@ test("manual send requires a current active admin and an allowlisted recipient",
   assert.equal((await request("POST", sendPath, { body, authorization })).status, 503);
   assert.equal(fetch.mock.callCount(), 0);
 
+  const allowlist = process.env.WHATSAPP_TEST_RECIPIENT_ALLOWLIST;
   process.env.WHATSAPP_SEND_ENABLED = "true";
+  process.env.WHATSAPP_TEMPLATE_NAME = "sample_template";
   try {
+    process.env.WHATSAPP_TEST_RECIPIENT_ALLOWLIST = "";
+    assert.equal((await request("POST", sendPath, { body, authorization })).status, 403);
+    assert.equal(fetch.mock.callCount(), 0);
+    process.env.WHATSAPP_TEST_RECIPIENT_ALLOWLIST = allowlist;
     const response = await request("POST", sendPath, { body, authorization });
     assert.equal(response.status, 200);
     assert.deepEqual(JSON.parse(response.text), { success: true, whatsappMessageId: messageId });
     assert.equal(fetch.mock.callCount(), 1);
   } finally {
     process.env.WHATSAPP_SEND_ENABLED = "false";
+    process.env.WHATSAPP_TEMPLATE_NAME = "";
+    process.env.WHATSAPP_TEST_RECIPIENT_ALLOWLIST = allowlist;
+  }
+});
+
+test("sender and manual route fail closed when only free text is supplied", async t => {
+  t.mock.method(Admin, "exists", async () => ({ _id: adminId }));
+  const fetch = t.mock.method(global, "fetch", async () => { throw Error("Unexpected provider request"); });
+  process.env.WHATSAPP_SEND_ENABLED = "true";
+  process.env.WHATSAPP_TEMPLATE_NAME = "  ";
+  try {
+    await assert.rejects(sendWhatsAppMessage({ sendNumber: testNumber, message: "test" }), {
+      code: "configuration",
+      message: "A WhatsApp template is required."
+    });
+    const result = await request("POST", sendPath, {
+      authorization: adminAuthorization(),
+      body: JSON.stringify({ sendNumber: testNumber, message: "test" })
+    });
+    assert.equal(result.status, 503);
+    assert.equal(fetch.mock.callCount(), 0);
+  } finally {
+    process.env.WHATSAPP_SEND_ENABLED = "false";
+    process.env.WHATSAPP_TEMPLATE_NAME = "";
   }
 });
 
@@ -393,7 +424,8 @@ test("scheduler preserves plan-day text, honors opt-in, and deduplicates legacy 
   const statusWrites = mockReminderUpdates(t, []);
   const fetch = t.mock.method(global, "fetch", async (_, { body }) => {
     const payload = JSON.parse(body);
-    assert.equal(payload.text.body, "Second day reminder");
+    assert.equal(payload.type, "template");
+    assert.equal(payload.template.components[0].parameters[0].text, "Second day reminder");
     assert.equal(payload.biz_opaque_callback_data, "nutricare-reminder:" + reminderId);
     if (fetch.mock.callCount() === 1) return new Response(null, { status: 400 });
     throw Error("timeout with private details");
@@ -402,6 +434,8 @@ test("scheduler preserves plan-day text, honors opt-in, and deduplicates legacy 
   await processSchedules();
   assert.equal(fetch.mock.callCount(), 0);
   process.env.WHATSAPP_SEND_ENABLED = "true";
+  process.env.WHATSAPP_TEMPLATE_NAME = "sample_template";
+  process.env.WHATSAPP_REMINDER_TEMPLATE_MESSAGE_PARAMETER = "true";
   try {
     await processSchedules();
     await processSchedules();
@@ -415,6 +449,114 @@ test("scheduler preserves plan-day text, honors opt-in, and deduplicates legacy 
     assert.equal(ReminderLog.schema.indexes()[0][1].unique, true);
   } finally {
     process.env.WHATSAPP_SEND_ENABLED = "false";
+    process.env.WHATSAPP_TEMPLATE_NAME = "";
+    process.env.WHATSAPP_REMINDER_TEMPLATE_MESSAGE_PARAMETER = "false";
+  }
+});
+
+test("scheduler sends ordered template parameters even with no manual test recipients", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-01T03:30:00.000Z") });
+  const schedule = {
+    _id: "four-parameters",
+    customerId: {
+      _id: customerId, name: "Test Patient", active: true, whatsappOptIn: true,
+      whatsappNumber: testNumber, timezone: "Asia/Kolkata"
+    },
+    activity: "Morning activity",
+    time: "09:00 AM", startDate: "2026-11-30", durationDays: 3, message: "base",
+    dayMessages: [{ day: 2, message: "Second day reminder" }]
+  };
+  t.mock.method(Schedule, "find", () => ({
+    populate: async (_, fields) => {
+      assert.ok(fields.split(" ").includes("name"));
+      return [schedule];
+    }
+  }));
+  t.mock.method(ReminderLog, "create", async () => ({ _id: reminderId }));
+  const row = { _id: reminderId, whatsappAttemptedAt: new Date(), status: "pending" };
+  mockReminderUpdates(t, [row]);
+  const payloads = [];
+  t.mock.method(global, "fetch", async (_, { body }) => {
+    payloads.push(JSON.parse(body));
+    return Response.json({ messages: [{ id: messageId }] });
+  });
+
+  const allowlist = process.env.WHATSAPP_TEST_RECIPIENT_ALLOWLIST;
+  process.env.WHATSAPP_TEST_RECIPIENT_ALLOWLIST = "";
+  process.env.WHATSAPP_SEND_ENABLED = "true";
+  process.env.WHATSAPP_TEMPLATE_NAME = "sample_template";
+  process.env.WHATSAPP_REMINDER_TEMPLATE_MESSAGE_PARAMETER = "4";
+  try {
+    await processSchedules();
+    assert.equal(payloads.length, 1);
+    assert.equal(payloads[0].type, "template");
+    assert.equal(payloads[0].to, testNumber);
+    assert.deepEqual(payloads[0].template.components, [{
+      type: "body",
+      parameters: [schedule.customerId.name, schedule.activity, "Second day reminder", schedule.time]
+        .map(text => ({ type: "text", text }))
+    }]);
+    assert.equal(row.status, "sent");
+    assert.equal(row.whatsappMessageId, messageId);
+
+    process.env.WHATSAPP_REMINDER_TEMPLATE_MESSAGE_PARAMETER = "false";
+    await processSchedules();
+    assert.equal(payloads.length, 2);
+    assert.equal(payloads[1].template.components, undefined);
+  } finally {
+    process.env.WHATSAPP_TEST_RECIPIENT_ALLOWLIST = allowlist;
+    process.env.WHATSAPP_SEND_ENABLED = "false";
+    process.env.WHATSAPP_TEMPLATE_NAME = "";
+    process.env.WHATSAPP_REMINDER_TEMPLATE_MESSAGE_PARAMETER = "false";
+  }
+});
+
+test("automatic welcomes require both switches and active opted-in customers", async t => {
+  t.mock.method(Customer, "create", async input => new Customer(input));
+  const payloads = [];
+  t.mock.method(global, "fetch", async (_, { body }) => {
+    payloads.push(JSON.parse(body));
+    return Response.json({ messages: [{ id: messageId }] });
+  });
+  const create = async (fields = {}) => {
+    const response = await request("POST", "/api/customers", {
+      authorization: adminAuthorization(),
+      body: JSON.stringify({
+        name: "Test Patient", phone: testNumber, whatsappNumber: testNumber,
+        active: true, whatsappOptIn: true, ...fields
+      })
+    });
+    assert.equal(response.status, 201);
+    return JSON.parse(response.text).whatsapp;
+  };
+
+  process.env.WHATSAPP_TEMPLATE_NAME = "sample_template";
+  try {
+    process.env.WHATSAPP_SEND_ENABLED = "true";
+    delete process.env.WHATSAPP_WELCOME_ENABLED;
+    assert.equal((await create()).skipped, true);
+
+    process.env.WHATSAPP_WELCOME_ENABLED = "true";
+    process.env.WHATSAPP_SEND_ENABLED = "false";
+    assert.equal((await create()).skipped, true);
+
+    process.env.WHATSAPP_SEND_ENABLED = "true";
+    assert.equal((await create({ active: false })).skipped, true);
+    assert.equal((await create({ whatsappOptIn: false })).skipped, true);
+    assert.equal(payloads.length, 0);
+
+    assert.deepEqual(await create(), { sent: true, skipped: false, messageId });
+    assert.equal(payloads.length, 1);
+    assert.equal(payloads[0].template.name, "sample_template");
+    assert.equal(payloads[0].template.components, undefined);
+
+    process.env.WHATSAPP_TEMPLATE_NAME = "";
+    assert.equal((await create()).skipped, true);
+    assert.equal(payloads.length, 1);
+  } finally {
+    process.env.WHATSAPP_SEND_ENABLED = "false";
+    process.env.WHATSAPP_WELCOME_ENABLED = "false";
+    process.env.WHATSAPP_TEMPLATE_NAME = "";
   }
 });
 

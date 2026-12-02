@@ -80,7 +80,7 @@ const processSchedules = async () => {
 
   try {
     const schedules = await Schedule.find({ enabled: true })
-      .populate("customerId", "phone whatsappNumber timezone active whatsappOptIn");
+      .populate("customerId", "name phone whatsappNumber timezone active whatsappOptIn");
 
     for (const schedule of schedules) {
       try {
@@ -135,14 +135,15 @@ const processSchedules = async () => {
         const callbackData = "nutricare-reminder:" + reminder._id;
         let result;
         try {
-          result = await sendWhatsAppMessage({
-            sendNumber,
-            message,
-            // Static templates keep their current payload. Dynamic templates can use the plan-day text.
-            templateVariables: process.env.WHATSAPP_REMINDER_TEMPLATE_MESSAGE_PARAMETER === "true"
-              ? [message] : undefined,
-            callbackData
-          });
+          const parameterMode = process.env.WHATSAPP_REMINDER_TEMPLATE_MESSAGE_PARAMETER;
+          let templateVariables;
+          if (parameterMode === "4") {
+            templateVariables = [customer.name, schedule.activity, message, schedule.time];
+          } else if (parameterMode === "true") {
+            templateVariables = [message];
+          }
+
+          result = await sendWhatsAppMessage({ sendNumber, templateVariables, callbackData });
         } catch (error) {
           // A pending row still holds the unique occurrence after an unconfirmed send.
           if (error instanceof WhatsAppSendError && !error.ambiguous) {

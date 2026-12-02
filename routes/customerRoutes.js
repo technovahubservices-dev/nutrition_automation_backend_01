@@ -27,11 +27,11 @@ router.post("/", async (req, res) => {
       reason: optedIn ? "WhatsApp sending is disabled." : "Customer has not opted in to WhatsApp."
     };
 
-    if (optedIn && isWhatsAppSendEnabled()) {
+    const welcomeEnabled = process.env.WHATSAPP_WELCOME_ENABLED?.trim().toLowerCase() === "true";
+    if (optedIn && welcomeEnabled && isWhatsAppSendEnabled()) {
       try {
         const { whatsappMessageId } = await sendWhatsAppMessage({
-          sendNumber: customer.whatsappNumber,
-          message: "Hello " + customer.name + ", welcome to NutriCare Automation."
+          sendNumber: customer.whatsappNumber
         });
         whatsappResult = { sent: true, skipped: false, messageId: whatsappMessageId };
       } catch (error) {

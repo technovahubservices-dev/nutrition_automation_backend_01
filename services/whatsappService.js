@@ -34,7 +34,6 @@ function buildTemplateParameters(templateVariables) {
 
 async function sendWhatsAppMessage({
   sendNumber,
-  message,
   templateName,
   templateLanguage,
   templateVariables,
@@ -60,9 +59,8 @@ async function sendWhatsAppMessage({
   const language = templateLanguage?.trim()
     || process.env.WHATSAPP_TEMPLATE_LANGUAGE?.trim()
     || "en_US";
-  const body = String(message || "").trim();
-  if (!name && !body) {
-    throw new WhatsAppSendError("message", "A message is required when a template is not used.", 400);
+  if (!name) {
+    throw new WhatsAppSendError("configuration", "A WhatsApp template is required.", 503);
   }
 
   const parameters = buildTemplateParameters(templateVariables);
@@ -71,16 +69,12 @@ async function sendWhatsAppMessage({
     recipient_type: "individual",
     to,
     ...(callbackData && { biz_opaque_callback_data: callbackData }),
-    ...(name
-      ? {
-          type: "template",
-          template: {
-            name,
-            language: { code: language },
-            ...(parameters.length && { components: [{ type: "body", parameters }] })
-          }
-        }
-      : { type: "text", text: { preview_url: false, body } })
+    type: "template",
+    template: {
+      name,
+      language: { code: language },
+      ...(parameters.length && { components: [{ type: "body", parameters }] })
+    }
   };
 
   let response;
