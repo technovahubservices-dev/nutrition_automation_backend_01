@@ -66,9 +66,17 @@ router.post("/", async (req, res) => {
 // Get all nutrition plans
 router.get("/", async (req, res) => {
   try {
-    const plans = await NutritionPlan.find()
-      .populate("customerId", "name phone whatsappNumber")
-      .sort({ createdAt: -1 });
+    const plans = await NutritionPlan.find().sort({ createdAt: -1 }).lean();
+
+    // Legacy rows may contain values that cannot be resolved as customer references.
+    for (const plan of plans) {
+      if (!mongoose.isObjectIdOrHexString(plan.customerId)) plan.customerId = null;
+    }
+    await NutritionPlan.populate(plans, {
+      path: "customerId",
+      select: "name phone whatsappNumber",
+      options: { lean: true }
+    });
 
     res.json(plans);
   } catch (error) {
@@ -99,6 +107,25 @@ router.get("/customer/:customerId", async (req, res) => {
       message: "Failed to get nutrition plans",
       error: error.message
     });
+  }
+});
+
+// Delete only the selected nutrition plan.
+router.delete("/:id", async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.isObjectIdOrHexString(id)) {
+    return res.status(400).json({ message: "Invalid nutrition plan ID" });
+  }
+
+  try {
+    const plan = await NutritionPlan.findByIdAndDelete(id);
+    if (!plan) {
+      return res.status(404).json({ message: "Nutrition plan not found" });
+    }
+
+    return res.json({ deletedPlanId: String(plan._id) });
+  } catch {
+    return res.status(500).json({ message: "Failed to delete nutrition plan" });
   }
 });
 
