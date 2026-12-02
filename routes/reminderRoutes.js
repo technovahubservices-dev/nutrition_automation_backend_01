@@ -2,9 +2,10 @@
 const mongoose = require("mongoose");
 const ReminderLog = require("../models/ReminderLog");
 const authMiddleware = require("../middleware/authMiddleware");
+const requireActiveAdmin = require("../middleware/requireActiveAdmin");
 
 const router = express.Router();
-router.use(authMiddleware);
+router.use(authMiddleware, requireActiveAdmin);
 
 router.get("/customer/:customerId", async (req, res) => {
   try {

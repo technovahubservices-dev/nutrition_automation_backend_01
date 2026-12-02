@@ -174,7 +174,15 @@ async function sendWhatsAppMessage({
   if (!response.ok) {
     logMetaFailure(bodyError || "http_error", response, data?.error, sensitiveValues);
     if (response.status >= 400 && response.status < 500 && response.status !== 408) {
-      throw new WhatsAppSendError("rejected", "Meta rejected the WhatsApp message.", 502);
+      const error = new WhatsAppSendError("rejected", "Meta rejected the WhatsApp message.", 502);
+      if ([130429, 131056, 80007].includes(data?.error?.code)) {
+        error.retryable = true;
+        const header = response.headers.get("retry-after");
+        const seconds = /^\d+$/.test(header || "") ? Number(header) : NaN;
+        const delay = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(header) - Date.now();
+        error.retryAfterMs = Number.isFinite(delay) ? Math.max(60_000, delay) : 60_000;
+      }
+      throw error;
     }
     throw new WhatsAppSendError("unconfirmed", "WhatsApp send outcome could not be confirmed.", 502, true);
   }

@@ -1,4 +1,5 @@
 ﻿const XLSX = require("xlsx");
+const { NutritionPlanLimitError, MAX_ROWS, MAX_COLUMNS, MAX_PLAN_TEXT } = require("./nutritionPlanLimits");
 
 const normalizeHeader = (value) =>
   String(value ?? "").trim().toLowerCase().replace(/[^a-z0-9]+/g, "");
@@ -47,21 +48,36 @@ const getDayNumbers = (header) => {
   return single ? [Number(single[1])] : [];
 };
 
-const parseNutritionSpreadsheet = (filePath) => {
-  const workbook = XLSX.readFile(filePath);
+function parseNutritionSpreadsheet(input, { csv = false } = {}) {
+  const options = { sheets: 0, sheetRows: MAX_ROWS + 1, dense: true };
+  const workbook = csv
+    ? XLSX.read(input, { ...options, type: "string" })
+    : Buffer.isBuffer(input) ? XLSX.read(input, options) : XLSX.readFile(input, options);
   const sheetName = workbook.SheetNames[0];
 
   if (!sheetName) {
     throw new Error("Spreadsheet does not contain any sheet");
   }
 
-  const matrix = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], {
+  const sheet = workbook.Sheets[sheetName];
+  if (!sheet?.["!ref"]) throw new Error("Spreadsheet is empty");
+  const range = XLSX.utils.decode_range(sheet["!fullref"] || sheet["!ref"]);
+  if (range.e.r >= MAX_ROWS || range.e.c >= MAX_COLUMNS) throw new NutritionPlanLimitError();
+
+  const matrix = XLSX.utils.sheet_to_json(sheet, {
     header: 1,
     defval: "",
     raw: false
   });
 
   if (!matrix.length) throw new Error("Spreadsheet is empty");
+  let textLength = 0;
+  for (const row of matrix) {
+    for (const cell of row) {
+      textLength += String(cell ?? "").length;
+      if (textLength > MAX_PLAN_TEXT) throw new NutritionPlanLimitError();
+    }
+  }
 
   const headerIndex = matrix.findIndex((row) => {
     const headers = row.map(normalizeHeader);
@@ -82,7 +98,7 @@ const parseNutritionSpreadsheet = (filePath) => {
   const rows = matrix.slice(headerIndex + 1)
     .filter((row) => row.some((cell) => String(cell ?? "").trim() !== ""))
     .map((row) => {
-      const result = {};
+      const result = Object.create(null);
       headers.forEach((header, columnIndex) => {
         if (header) result[header] = row[columnIndex] ?? "";
       });
@@ -100,6 +116,7 @@ const parseNutritionSpreadsheet = (filePath) => {
   if (!dayColumns.length) return rows.map(normalizeRow);
 
   const grouped = new Map();
+  let expandedTextLength = 0;
 
   rows.forEach((row, index) => {
     const time = getCell(row, ["Time"]);
@@ -130,6 +147,8 @@ const parseNutritionSpreadsheet = (filePath) => {
 
       days.forEach((day) => {
         const message = `Day ${day}: ${mealDescription}`;
+        expandedTextLength += message.length + 1;
+        if (expandedTextLength > MAX_PLAN_TEXT) throw new NutritionPlanLimitError();
         const existing = schedule.dayMessages.find(
           (item) => item.day === day
         );
@@ -153,7 +172,7 @@ const parseNutritionSpreadsheet = (filePath) => {
   }
 
   return schedules;
-};
+}
 
 const parseNutritionExcel = parseNutritionSpreadsheet;
 

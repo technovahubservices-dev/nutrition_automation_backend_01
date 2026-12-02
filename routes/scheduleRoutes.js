@@ -2,59 +2,29 @@
 const mongoose = require("mongoose");
 
 const Schedule = require("../models/Schedule");
+const { cleanSchedule, validateScheduleReferences } = require("../utils/scheduleValidation");
+const { ApiError, sendApiError } = require("../utils/apiErrors");
 const authMiddleware = require("../middleware/authMiddleware");
+const requireActiveAdmin = require("../middleware/requireActiveAdmin");
 
 const router = express.Router();
 
-router.use(authMiddleware);
+router.use(authMiddleware, requireActiveAdmin);
 
-// Get all schedules for a customer
-// Create a schedule directly from Patient Details
+// Create a schedule directly from Patient Details.
 router.post("/customer/:customerId", async (req, res) => {
   try {
     const { customerId } = req.params;
-    const { planId, time, activity, message, startDate, durationDays, whatsappEnabled, enabled } = req.body;
-
-    if (!mongoose.Types.ObjectId.isValid(customerId)) {
-      return res.status(400).json({ message: "Invalid customer ID" });
-    }
-    if (planId && !mongoose.Types.ObjectId.isValid(planId)) {
-      return res.status(400).json({ message: "Invalid nutrition plan ID" });
-    }
-
-    const cleanTime = String(time || "").trim();
-    const cleanActivity = String(activity || "").trim();
-    const cleanMessage = String(message || cleanActivity).trim();
-    if (!cleanTime || !cleanActivity || !cleanMessage) {
-      return res.status(400).json({ message: "Time, activity, and message are required" });
-    }
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(startDate || ""))) {
-      return res.status(400).json({ message: "startDate must use YYYY-MM-DD" });
-    }
-    const days = Number(durationDays);
-    if (!Number.isInteger(days) || days < 1) {
-      return res.status(400).json({ message: "durationDays must be a positive whole number" });
-    }
-
-    const payload = {
-      customerId,
-      time: cleanTime,
-      activity: cleanActivity,
-      message: cleanMessage,
-      repeat: "daily",
-      startDate: String(startDate),
-      durationDays: days,
-      whatsappEnabled: whatsappEnabled !== false,
-      enabled: enabled !== false
-    };
-    if (planId) payload.planId = planId;
-
-    const schedule = await Schedule.create(payload);
+    const { planId } = req.body || {};
+    const fields = cleanSchedule(req.body);
+    await validateScheduleReferences(customerId, planId);
+    const schedule = await Schedule.create({ ...fields, customerId, planId });
     return res.status(201).json({ message: "Schedule created successfully", schedule });
   } catch (error) {
-    return res.status(400).json({ message: "Failed to create schedule", error: error.message });
+    return sendApiError(res, error, "Failed to create schedule");
   }
 });
+
 router.get("/customer/:customerId", async (req, res) => {
   try {
     const { customerId } = req.params;
@@ -72,8 +42,7 @@ router.get("/customer/:customerId", async (req, res) => {
     res.json(schedules);
   } catch (error) {
     res.status(500).json({
-      message: "Failed to get schedules",
-      error: error.message
+      message: "Failed to get schedules"
     });
   }
 });
@@ -100,66 +69,33 @@ router.get("/:id", async (req, res) => {
     res.json(schedule);
   } catch (error) {
     res.status(500).json({
-      message: "Failed to get schedule",
-      error: error.message
+      message: "Failed to get schedule"
     });
   }
 });
 
-// Update schedule
+// Update schedule after validating the resulting timing and its existing associations.
 router.put("/:id", async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.isObjectIdOrHexString(id)) return res.status(400).json({ message: "Invalid schedule ID" });
+
   try {
-    const { id } = req.params;
-
-    if (!mongoose.Types.ObjectId.isValid(id)) {
-      return res.status(400).json({
-        message: "Invalid schedule ID"
-      });
-    }
-
-    const allowedFields = [
-      "time", "activity", "message", "repeat", "startDate",
-      "durationDays", "whatsappEnabled", "enabled"
-    ];
-    const updates = {};
-    for (const field of allowedFields) {
-      if (Object.prototype.hasOwnProperty.call(req.body, field)) {
-        updates[field] = req.body[field];
-      }
-    }
-
-    if (updates.startDate && !/^\d{4}-\d{2}-\d{2}$/.test(String(updates.startDate))) {
-      return res.status(400).json({ message: "startDate must use YYYY-MM-DD" });
-    }
-
-    if (updates.durationDays !== undefined) {
-      const days = Number(updates.durationDays);
-      if (!Number.isInteger(days) || days < 1) {
-        return res.status(400).json({ message: "durationDays must be a positive whole number" });
-      }
-      updates.durationDays = days;
-    }
-
-    const schedule = await Schedule.findByIdAndUpdate(id, updates, {
-      new: true,
-      runValidators: true
-    });
-
-    if (!schedule) {
-      return res.status(404).json({
-        message: "Schedule not found"
-      });
-    }
-
-    res.json({
-      message: "Schedule updated successfully",
-      schedule
-    });
+    const existing = await Schedule.findById(id).lean();
+    if (!existing) throw new ApiError(404, "Schedule not found.");
+    const fields = ["time", "activity", "message", "repeat", "startDate", "durationDays", "whatsappEnabled", "enabled"];
+    const updates = fields.filter(field => Object.hasOwn(req.body || {}, field));
+    const candidate = { ...existing, ...Object.fromEntries(updates.map(field => [field, req.body[field]])) };
+    const cleaned = cleanSchedule(candidate, { allowUndated: !updates.includes("startDate") && !updates.includes("durationDays") });
+    if (cleaned.enabled !== false) await validateScheduleReferences(existing.customerId, existing.planId);
+    const schedule = await Schedule.findOneAndUpdate(
+      { _id: id, updatedAt: existing.updatedAt ?? null },
+      { $set: Object.fromEntries(updates.map(field => [field, cleaned[field] ?? null])) },
+      { new: true, runValidators: true }
+    );
+    if (!schedule) throw new ApiError(409, "Schedule changed. Refresh and try again.");
+    return res.json({ message: "Schedule updated successfully", schedule });
   } catch (error) {
-    res.status(500).json({
-      message: "Failed to update schedule",
-      error: error.message
-    });
+    return sendApiError(res, error, "Failed to update schedule");
   }
 });
 
@@ -187,8 +123,7 @@ router.delete("/:id", async (req, res) => {
     });
   } catch (error) {
     res.status(500).json({
-      message: "Failed to delete schedule",
-      error: error.message
+      message: "Failed to delete schedule"
     });
   }
 });

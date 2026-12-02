@@ -133,14 +133,13 @@ router.post("/login", async (req, res) => {
     });
   } catch (error) {
     res.status(500).json({
-      message: "Admin login failed",
-      error: error.message
+      message: "Admin login failed"
     });
   }
 });
 
 // Logged-in admin profile
-router.get("/me", authMiddleware, async (req, res) => {
+router.get("/me", authMiddleware, requireActiveAdmin, async (req, res) => {
   try {
     const admin = await Admin.findById(
       req.admin.adminId
@@ -157,8 +156,7 @@ router.get("/me", authMiddleware, async (req, res) => {
     });
   } catch (error) {
     res.status(500).json({
-      message: "Failed to get admin profile",
-      error: error.message
+      message: "Failed to get admin profile"
     });
   }
 });

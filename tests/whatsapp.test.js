@@ -35,6 +35,7 @@ before(async () => {
     MONGODB_URI: "unused-test-uri",
     JWT_SECRET: "test-jwt-secret",
     WHATSAPP_SEND_ENABLED: "false",
+    WHATSAPP_REMINDER_CATCH_UP_MINUTES: "0",
     WHATSAPP_WELCOME_ENABLED: "false",
     WHATSAPP_TOKEN: "test-meta-token",
     WHATSAPP_PHONE_NUMBER_ID: "12345",
@@ -611,6 +612,30 @@ test("unconfirmed Meta sends distinguish missing IDs, invalid IDs, unreadable JS
   }
 });
 
+function mockDispatchQueue(t) {
+  const create = ReminderLog.create.bind(ReminderLog);
+  const rows = [];
+  t.mock.method(ReminderLog, "create", async occurrence => {
+    const { _id } = await create(occurrence);
+    const row = { ...occurrence, _id, attemptCount: 0 };
+    rows.push(row);
+    return row;
+  });
+  t.mock.method(Schedule, "exists", async () => true);
+  t.mock.method(Customer, "exists", async () => true);
+  t.mock.method(ReminderLog, "updateMany", async () => {});
+  t.mock.method(ReminderLog, "find", () => ({
+    sort: () => ({ limit: async () => rows.filter(row => row.dispatchState === "queued") })
+  }));
+  t.mock.method(ReminderLog, "findOneAndUpdate", async filter => {
+    const row = rows.find(item => item._id === filter._id && item.dispatchState === "queued");
+    if (!row) return null;
+    row.dispatchState = "attempted";
+    row.attemptCount += 1;
+    return row;
+  });
+}
+
 test("scheduler preserves plan-day text, honors opt-in, and deduplicates legacy and ambiguous attempts", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-01T03:30:00.000Z") });
   const schedule = {
@@ -636,6 +661,7 @@ test("scheduler preserves plan-day text, honors opt-in, and deduplicates legacy 
     insertions.add(scheduleId);
     return { _id: reminderId };
   });
+  mockDispatchQueue(t);
   const writes = t.mock.method(ReminderLog, "updateOne", async () => {});
   const statusWrites = mockReminderUpdates(t, []);
   const fetch = t.mock.method(global, "fetch", async (_, { body }) => {
@@ -689,6 +715,7 @@ test("scheduler sends positional and named parameters even with no manual test r
     }
   }));
   t.mock.method(ReminderLog, "create", async () => ({ _id: reminderId }));
+  mockDispatchQueue(t);
   const row = { _id: reminderId, whatsappAttemptedAt: new Date(), status: "pending" };
   mockReminderUpdates(t, [row]);
   const payloads = [];
@@ -748,6 +775,7 @@ test("scheduler sends positional and named parameters even with no manual test r
 });
 
 test("automatic welcomes require both switches and active opted-in customers", async t => {
+  t.mock.method(Admin, "exists", async () => ({ _id: adminId }));
   t.mock.method(Customer, "create", async input => new Customer(input));
   const payloads = [];
   t.mock.method(global, "fetch", async (_, { body }) => {
@@ -797,6 +825,7 @@ test("automatic welcomes require both switches and active opted-in customers", a
 });
 
 test("customer creation, admin login, and reminder read remain available while writes are provider-owned", async t => {
+  t.mock.method(Admin, "exists", async () => ({ _id: adminId }));
   const authorization = adminAuthorization();
   assert.equal((await request("POST", "/api/auth/register", { body: "{}" })).status, 401);
   const passwordHash = await bcrypt.hash("dummy-password", 4);

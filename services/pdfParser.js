@@ -1,5 +1,6 @@
 ﻿const fs = require("fs");
 const { PDFParse } = require("pdf-parse");
+const { NutritionPlanLimitError, MAX_PDF_PAGES, MAX_PLAN_TEXT } = require("./nutritionPlanLimits");
 
 const TIME_PATTERN =
   /^\s*(\d{1,2}(?::|\.)?\d{0,2}\s*(?:AM|PM)|\d{1,2}:\d{2})\s*/i;
@@ -77,19 +78,15 @@ const splitScheduleContent = (content) => {
   };
 };
 
-const parseNutritionPdf = async (filePath) => {
-  if (!filePath || !fs.existsSync(filePath)) {
-    throw new Error("PDF file could not be found");
-  }
-
-  const buffer = fs.readFileSync(filePath);
-
-  const parser = new PDFParse({
-    data: buffer
-  });
+const parseNutritionPdf = async (input) => {
+  const buffer = Buffer.isBuffer(input) ? input : fs.readFileSync(input);
+  const parser = new PDFParse({ data: buffer, isEvalSupported: false });
 
   try {
-    const result = await parser.getText();
+    const result = await parser.getText({ first: MAX_PDF_PAGES });
+    if (result.total > MAX_PDF_PAGES || result.text.length > MAX_PLAN_TEXT) {
+      throw new NutritionPlanLimitError();
+    }
 
     const text = String(result.text || "")
       .replace(/\r/g, "")

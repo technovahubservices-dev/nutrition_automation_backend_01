@@ -1,7 +1,7 @@
 ﻿require("dotenv").config();
 
 const express = require("express");
-const cors = require("cors");
+const browserCors = require("./middleware/browserCors");
 
 const connectDB = require("./config/db");
 const initializeAdmin = require("./utils/initAdmin");
@@ -24,7 +24,7 @@ const app = express();
 const PORT = process.env.PORT || 5000;
 
 // Middleware
-app.use(cors());
+app.use(browserCors());
 app.use("/api/whatsapp/webhook", whatsappWebhookRoutes);
 app.use(express.json());
 
@@ -36,6 +36,16 @@ app.use("/api/nutrition-plans", nutritionPlanUploadRoutes);
 app.use("/api/schedules", scheduleRoutes);
 app.use("/api/reminders", reminderRoutes);
 app.use("/api/whatsapp", whatsappRoutes);
+
+// Handle body parsing failures without returning raw request excerpts or stack traces.
+app.use((error, req, res, next) => {
+  if (res.headersSent) return next(error);
+  if (error.status === 413) return res.status(413).json({ message: "Request body is too large." });
+  if (error.status === 400) return res.status(400).json({ message: "Invalid request body." });
+  if (error.status === 415) return res.status(415).json({ message: "Unsupported request content." });
+  console.error("Unexpected API request failure.");
+  return res.status(500).json({ message: "Unexpected server error." });
+});
 
 // Test route
 app.get("/", (req, res) => {

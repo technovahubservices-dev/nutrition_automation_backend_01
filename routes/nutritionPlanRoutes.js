@@ -2,11 +2,14 @@
 const mongoose = require("mongoose");
 const NutritionPlan = require("../models/NutritionPlan");
 const authMiddleware = require("../middleware/authMiddleware");
+const requireActiveAdmin = require("../middleware/requireActiveAdmin");
 const Customer = require("../models/Customer");
+const { deletePlan } = require("../services/nutritionPlanActivation");
+const { sendApiError } = require("../utils/apiErrors");
 
 const router = express.Router();
 
-router.use(authMiddleware);
+router.use(authMiddleware, requireActiveAdmin);
 
 // Create nutrition plan
 router.post("/", async (req, res) => {
@@ -57,8 +60,7 @@ router.post("/", async (req, res) => {
     });
   } catch (error) {
     res.status(500).json({
-      message: "Failed to create nutrition plan",
-      error: error.message
+      message: "Failed to create nutrition plan"
     });
   }
 });
@@ -81,8 +83,7 @@ router.get("/", async (req, res) => {
     res.json(plans);
   } catch (error) {
     res.status(500).json({
-      message: "Failed to get nutrition plans",
-      error: error.message
+      message: "Failed to get nutrition plans"
     });
   }
 });
@@ -104,8 +105,7 @@ router.get("/customer/:customerId", async (req, res) => {
     res.json(plans);
   } catch (error) {
     res.status(500).json({
-      message: "Failed to get nutrition plans",
-      error: error.message
+      message: "Failed to get nutrition plans"
     });
   }
 });
@@ -118,14 +118,9 @@ router.delete("/:id", async (req, res) => {
   }
 
   try {
-    const plan = await NutritionPlan.findByIdAndDelete(id);
-    if (!plan) {
-      return res.status(404).json({ message: "Nutrition plan not found" });
-    }
-
-    return res.json({ deletedPlanId: String(plan._id) });
-  } catch {
-    return res.status(500).json({ message: "Failed to delete nutrition plan" });
+    return res.json(await deletePlan(id));
+  } catch (error) {
+    return sendApiError(res, error, "Failed to delete nutrition plan");
   }
 });
 

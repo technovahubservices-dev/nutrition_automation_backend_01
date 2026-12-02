@@ -3,6 +3,7 @@ const mongoose = require("mongoose");
 
 const Customer = require("../models/Customer");
 const authMiddleware = require("../middleware/authMiddleware");
+const requireActiveAdmin = require("../middleware/requireActiveAdmin");
 const {
   isWhatsAppSendEnabled,
   sendWhatsAppMessage,
@@ -11,7 +12,7 @@ const {
 
 const router = express.Router();
 
-router.use(authMiddleware);
+router.use(authMiddleware, requireActiveAdmin);
 
 // Create customer
 // Create customer
@@ -51,8 +52,7 @@ router.post("/", async (req, res) => {
     });
   } catch (error) {
     res.status(500).json({
-      message: "Failed to create customer",
-      error: error.message
+      message: "Failed to create customer"
     });
   }
 });
@@ -65,8 +65,7 @@ router.get("/", async (req, res) => {
     res.json(customers);
   } catch (error) {
     res.status(500).json({
-      message: "Failed to get customers",
-      error: error.message
+      message: "Failed to get customers"
     });
   }
 });
@@ -93,8 +92,7 @@ router.get("/:id", async (req, res) => {
     res.json(customer);
   } catch (error) {
     res.status(500).json({
-      message: "Failed to get customer",
-      error: error.message
+      message: "Failed to get customer"
     });
   }
 });
@@ -131,8 +129,7 @@ router.put("/:id", async (req, res) => {
     });
   } catch (error) {
     res.status(500).json({
-      message: "Failed to update customer",
-      error: error.message
+      message: "Failed to update customer"
     });
   }
 });
@@ -161,8 +158,7 @@ router.delete("/:id", async (req, res) => {
     });
   } catch (error) {
     res.status(500).json({
-      message: "Failed to delete customer",
-      error: error.message
+      message: "Failed to delete customer"
     });
   }
 });

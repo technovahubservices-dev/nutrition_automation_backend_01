@@ -13,33 +13,32 @@
     .trim()
     .toUpperCase();
 
-  const rangeWithSharedPeriod = value.match(
-    /^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*-\s*\d{1,2}:\d{2}(?::\d{2})?\s*(AM|PM)$/
+  // Ranges use their first time, while both endpoints still have to be valid.
+  const sharedPeriodRange = value.match(
+    /^(\d{1,2}:\d{2}(?::\d{2})?)\s*-\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*(AM|PM)$/
   );
-  if (rangeWithSharedPeriod) {
-    value = `${rangeWithSharedPeriod[1]}:${rangeWithSharedPeriod[2]}${rangeWithSharedPeriod[3] ? `:${rangeWithSharedPeriod[3]}` : ""} ${rangeWithSharedPeriod[4]}`;
-  } else {
-    // If a range has AM/PM only on the first time, preserve its start time.
-    const startPeriodRange = value.match(
-      /^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)\s*-\s*\d{1,2}:\d{2}(?::\d{2})?$/
-    );
-    if (startPeriodRange) {
-      value = `${startPeriodRange[1]}:${startPeriodRange[2]}${startPeriodRange[3] ? `:${startPeriodRange[3]}` : ""} ${startPeriodRange[4]}`;
-    } else {
-      // Also accept 24-hour HH:mm or HH:mm:ss, e.g. "09:00" -> 09:00.
-      const twentyFourHour = value.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
-      if (twentyFourHour) {
-        const hour24 = Number(twentyFourHour[1]);
-        const minute24 = Number(twentyFourHour[2]);
-        const second24 = Number(twentyFourHour[3] ?? 0);
-        if (hour24 > 23 || minute24 > 59 || second24 > 59) {
-          throw new Error(`Invalid schedule time: ${original}`);
-        }
-        return { hour: hour24, minute: minute24, second: second24 };
-      }
-    }
+  const startPeriodRange = value.match(
+    /^(\d{1,2}:\d{2}(?::\d{2})?)\s*(AM|PM)\s*-\s*(\d{1,2}:\d{2}(?::\d{2})?)$/
+  );
+  if (sharedPeriodRange || startPeriodRange) {
+    const [start, end, period] = sharedPeriodRange
+      ? sharedPeriodRange.slice(1)
+      : [startPeriodRange[1], startPeriodRange[3], startPeriodRange[2]];
+    parseScheduleTime(sharedPeriodRange ? end + " " + period : end);
+    return parseScheduleTime(start + " " + period);
   }
 
+  const twentyFourHour = value.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (twentyFourHour) {
+    const [, rawHour, rawMinute, rawSecond = "0"] = twentyFourHour;
+    const [hour, minute, second] = [rawHour, rawMinute, rawSecond].map(Number);
+    if (hour > 23 || minute > 59 || second > 59) {
+      throw new Error("Invalid schedule time.");
+    }
+    return { hour, minute, second };
+  }
+
+  value = value.replace(/^(\d{1,2})\s*(AM|PM)$/, "$1:00 $2");
   const match = value.match(
     /^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)$/
   );
@@ -69,19 +68,31 @@
   return { hour, minute, second };
 };
 
+const formatters = new Map();
+
+function isCalendarDate(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parsed = new Date(value + "T00:00:00Z");
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
 const getCurrentTimeInTimezone = (timezone, now = new Date()) => {
   const values = {};
 
-  const formatter = new Intl.DateTimeFormat("en-GB", {
-    timeZone: timezone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hourCycle: "h23",
-  });
+  let formatter = formatters.get(timezone);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat("en-GB", {
+      timeZone: timezone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    });
+    if (formatters.size < 512) formatters.set(timezone, formatter);
+  }
 
   for (const part of formatter.formatToParts(now)) {
     if (part.type !== "literal") {
@@ -98,6 +109,7 @@ const getCurrentTimeInTimezone = (timezone, now = new Date()) => {
 };
 
 module.exports = {
+  isCalendarDate,
   parseScheduleTime,
   getCurrentTimeInTimezone,
 };

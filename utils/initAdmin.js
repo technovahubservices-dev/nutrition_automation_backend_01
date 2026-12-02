@@ -49,8 +49,7 @@ const initializeAdmin = async () => {
       {
         $set: {
           passwordHash,
-          role: ADMIN_ROLE,
-          active: true
+          role: ADMIN_ROLE
         }
       },
       {

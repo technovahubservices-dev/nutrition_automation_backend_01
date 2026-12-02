@@ -1,337 +1,127 @@
 ﻿const express = require("express");
 const multer = require("multer");
 const mongoose = require("mongoose");
-const fs = require("fs");
 const path = require("path");
 
 const Customer = require("../models/Customer");
 const NutritionPlan = require("../models/NutritionPlan");
-const Schedule = require("../models/Schedule");
+const { confirmPlan } = require("../services/nutritionPlanActivation");
+const { cleanSchedule, cleanDayMessages } = require("../utils/scheduleValidation");
+const { parseScheduleTime } = require("../utils/timeUtils");
+const { ApiError, sendApiError } = require("../utils/apiErrors");
 
-const {
-  parseNutritionSpreadsheet
-} = require("../services/excelParser");
-
-const {
-  parseNutritionPdf
-} = require("../services/pdfParser");
+const parseNutritionPlanUpload = require("../services/parseNutritionPlanUpload");
+const { MAX_UPLOAD_BYTES } = require("../services/nutritionPlanLimits");
 
 const authMiddleware = require("../middleware/authMiddleware");
+const requireActiveAdmin = require("../middleware/requireActiveAdmin");
 
 const router = express.Router();
 
-router.use(authMiddleware);
+router.use(authMiddleware, requireActiveAdmin);
 
-const upload = multer({
-  dest: "uploads/"
-});
+const FILE_TYPES = new Map([
+  [".xlsx", "excel"], [".xls", "excel"], [".csv", "excel"], [".pdf", "pdf"]
+]);
+const MAX_CONCURRENT_UPLOADS = 2;
+let activeUploads = 0;
 
-const removeUploadedFile = (filePath) => {
-  if (
-    filePath &&
-    fs.existsSync(filePath)
-  ) {
-    fs.unlinkSync(filePath);
+const receiveUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_UPLOAD_BYTES, files: 1, fields: 1, parts: 2, fieldSize: 128, fieldNameSize: 32 },
+  fileFilter: (req, file, callback) => {
+    const extension = path.extname(file.originalname).toLowerCase();
+    callback(null, FILE_TYPES.has(extension));
   }
-};
+}).single("file");
 
-const getFileType = (file) => {
-  const extension = path
-    .extname(file.originalname)
-    .toLowerCase();
-
-  if (
-    extension === ".xlsx" ||
-    extension === ".xls" ||
-    extension === ".csv"
-  ) {
-    return "excel";
+// Upload and parse the preview. Schedules are only created by confirmation.
+router.post("/upload", async (req, res) => {
+  if (!req.is("multipart/form-data")) {
+    return res.status(415).json({ message: "Use multipart/form-data to upload a nutrition plan." });
+  }
+  if (activeUploads >= MAX_CONCURRENT_UPLOADS) {
+    return res.status(503).json({ message: "Nutrition plan uploads are busy. Try again shortly." });
   }
 
-  if (extension === ".pdf") {
-    return "pdf";
-  }
-
-  return null;
-};
-
-// Upload + parse + return preview
-router.post(
-  "/upload",
-  upload.single("file"),
-  async (req, res) => {
+  activeUploads += 1;
+  try {
     try {
-      const { customerId } = req.body;
-
-      if (!req.file) {
-        return res.status(400).json({
-          message: "Nutrition plan file is required"
-        });
-      }
-
-      if (
-        !mongoose.Types.ObjectId.isValid(
-          customerId
-        )
-      ) {
-        removeUploadedFile(req.file.path);
-
-        return res.status(400).json({
-          message: "Invalid customer ID"
-        });
-      }
-
-      const customer =
-        await Customer.findById(customerId);
-
-      if (!customer) {
-        removeUploadedFile(req.file.path);
-
-        return res.status(404).json({
-          message: "Customer not found"
-        });
-      }
-
-      const fileType = getFileType(req.file);
-
-      if (!fileType) {
-        removeUploadedFile(req.file.path);
-
-        return res.status(400).json({
-          message:
-            "Unsupported file type. Use XLSX, XLS, CSV or PDF."
-        });
-      }
-
-      let schedules;
-
-      if (fileType === "excel") {
-        schedules =
-          parseNutritionSpreadsheet(
-            req.file.path
-          );
-      } else {
-        schedules =
-          await parseNutritionPdf(
-            req.file.path
-          );
-      }
-
-      if (!schedules.length) {
-        throw new Error(
-          "No schedule entries were extracted"
-        );
-      }
-
-      /*
-       * Important:
-       * Do NOT create Schedule records here.
-       *
-       * The admin must first review and confirm
-       * the extracted schedule.
-       */
-
-      const plan =
-        await NutritionPlan.create({
-          customerId,
-          fileName:
-            req.file.originalname,
-          fileType,
-          status: "uploaded"
-        });
-
-      removeUploadedFile(req.file.path);
-
-      return res.status(201).json({
-        message:
-          "Nutrition plan uploaded and parsed. Review the preview before confirming.",
-        plan,
-        preview: schedules
+      await new Promise((resolve, reject) => {
+        receiveUpload(req, res, error => error ? reject(error) : resolve());
       });
     } catch (error) {
-      if (req.file) {
-        removeUploadedFile(
-          req.file.path
-        );
+      if (error.code === "LIMIT_FILE_SIZE") {
+        return res.status(413).json({ message: "Nutrition plan files must be 8 MiB or less." });
       }
-
-      return res.status(500).json({
-        message:
-          "Failed to upload and parse nutrition plan",
-        error: error.message
-      });
+      return res.status(400).json({ message: "Invalid upload. Send one file and one customer ID." });
     }
+
+    if (!req.file) {
+      return res.status(400).json({ message: "Select one XLSX, XLS, CSV or PDF nutrition plan file." });
+    }
+
+    const { customerId } = req.body;
+    if (!mongoose.isObjectIdOrHexString(customerId)) {
+      return res.status(400).json({ message: "Invalid customer ID" });
+    }
+    const customer = await Customer.findById(customerId).select("_id");
+    if (!customer) {
+      return res.status(404).json({ message: "Customer not found" });
+    }
+
+    const extension = path.extname(req.file.originalname).toLowerCase();
+    const { status, message, preview } = await parseNutritionPlanUpload(req.file.buffer, extension);
+    if (status) return res.status(status).json({ message });
+
+    const plan = await NutritionPlan.create({
+      customerId,
+      fileName: req.file.originalname,
+      fileType: FILE_TYPES.get(extension),
+      status: "uploaded"
+    });
+
+    return res.status(201).json({
+      message: "Nutrition plan uploaded and parsed. Review the preview before confirming.",
+      plan,
+      preview
+    });
+  } catch {
+    return res.status(500).json({ message: "Failed to upload and parse nutrition plan" });
+  } finally {
+    activeUploads -= 1;
   }
-);
-
-// Confirm admin-reviewed schedule
-router.post(
-  "/:planId/confirm",
-  async (req, res) => {
-    try {
-      const { planId } = req.params;
-      const { schedules } = req.body;
-
-      if (
-        !mongoose.Types.ObjectId.isValid(
-          planId
-        )
-      ) {
-        return res.status(400).json({
-          message: "Invalid nutrition plan ID"
-        });
-      }
-
-      if (
-        !Array.isArray(schedules) ||
-        schedules.length === 0
-      ) {
-        return res.status(400).json({
-          message:
-            "At least one schedule entry is required"
-        });
-      }
-
-      const plan =
-        await NutritionPlan.findById(planId);
-
-      if (!plan) {
-        return res.status(404).json({
-          message: "Nutrition plan not found"
-        });
-      }
-
-      if (plan.status !== "uploaded") {
-        return res.status(400).json({
-          message:
-            "This nutrition plan has already been processed or cannot be confirmed."
-        });
-      }
-
-      const customer =
-        await Customer.findById(
-          plan.customerId
-        );
-
-      if (!customer) {
-        return res.status(404).json({
-          message: "Customer not found"
-        });
-      }
-
-      const cleanedSchedules = schedules.map((item, index) => {
-  const time = String(item.time || "").trim();
-  const activity = String(item.activity || "").trim();
-  const message = String(item.message || activity).trim();
-
-  if (!time || !activity || !message) {
-    throw new Error(
-      `Schedule row ${index + 1}: time, activity and message are required`
-    );
-  }
-
-  let dayMessages;
-
-  if (Array.isArray(item.dayMessages) && item.dayMessages.length > 0) {
-    const seenDays = new Set();
-
-    dayMessages = item.dayMessages.map((entry) => {
-      const day = Number(entry.day);
-      const dayMessage = String(entry.message || "").trim();
-
-      if (!Number.isInteger(day) || day < 1 || !dayMessage) {
-        throw new Error(`Schedule row ${index + 1}: invalid day-specific message`);
-      }
-
-      if (seenDays.has(day)) {
-        throw new Error(`Schedule row ${index + 1}: duplicate plan day ${day}`);
-      }
-
-      seenDays.add(day);
-      return { day, message: dayMessage };
-    }).sort((a, b) => a.day - b.day);
-  }
-
-  const durationDays =
-    item.durationDays === "" || item.durationDays == null
-      ? undefined
-      : Number(item.durationDays);
-
-  if (
-    durationDays !== undefined &&
-    (!Number.isInteger(durationDays) || durationDays < 1)
-  ) {
-    throw new Error(`Schedule row ${index + 1}: duration must be a positive whole number`);
-  }
-
-  return {
-    customerId: customer._id,
-    planId: plan._id,
-    time,
-    activity,
-    message,
-    ...(dayMessages ? { dayMessages } : {}),
-    repeat: item.repeat === "once" ? "once" : "daily",
-    startDate: item.startDate ? String(item.startDate).trim() : undefined,
-    durationDays,
-    whatsappEnabled: item.whatsappEnabled !== false,
-    enabled: item.enabled !== false
-  };
 });
-/*
-       * Activate this plan as the patient's current plan.
-       *
-       * Disable schedules belonging to older plans for this
-       * patient so the scheduler cannot process multiple plans.
-       */
 
-      await Schedule.updateMany(
-        {
-          customerId: customer._id,
-          planId: { $ne: plan._id },
-          enabled: true
-        },
-        {
-          $set: {
-            enabled: false
-          }
-        }
-      );
-
-      // Remove any schedules previously created for this plan
-      await Schedule.deleteMany({
-        customerId: customer._id,
-        planId: plan._id
-      });
-
-      const createdSchedules =
-        await Schedule.insertMany(
-          cleanedSchedules
-        );
-
-      plan.status = "processed";
-
-      await plan.save();
-
-      return res.json({
-        message:
-          "Nutrition plan confirmed and schedule activated successfully",
-        plan,
-        schedules: createdSchedules
-      });
-    } catch (error) {
-      return res.status(500).json({
-        message:
-          "Failed to confirm nutrition plan",
-        error: error.message
-      });
-    }
+// Confirm admin-reviewed schedule.
+router.post("/:planId/confirm", async (req, res) => {
+  const { planId } = req.params;
+  const { schedules } = req.body || {};
+  if (!mongoose.isObjectIdOrHexString(planId)) return res.status(400).json({ message: "Invalid nutrition plan ID" });
+  if (!Array.isArray(schedules) || schedules.length === 0) {
+    return res.status(400).json({ message: "At least one schedule entry is required" });
   }
-);
+
+  try {
+    const keys = new Set();
+    const reviewed = schedules.map((row, index) => {
+      try {
+        const fields = cleanSchedule(row);
+        const { hour, minute, second } = parseScheduleTime(fields.time);
+        const key = JSON.stringify([fields.startDate, hour, minute, second, fields.activity.toLowerCase()]);
+        if (keys.has(key)) throw new ApiError(400, "This activity and time are duplicated for the same start date.");
+        keys.add(key);
+        return { ...fields, dayMessages: cleanDayMessages(row.dayMessages, fields.durationDays) };
+      } catch (error) {
+        if (error instanceof ApiError) throw new ApiError(400, "Schedule row " + (index + 1) + ". " + error.message);
+        throw error;
+      }
+    });
+    const result = await confirmPlan(planId, reviewed);
+    return res.json({ message: "Nutrition plan confirmed and schedule activated successfully", ...result });
+  } catch (error) {
+    return sendApiError(res, error, "Failed to confirm nutrition plan");
+  }
+});
 
 module.exports = router;
-
-
-
-
-

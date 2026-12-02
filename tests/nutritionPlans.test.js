@@ -3,7 +3,9 @@ const { once } = require("node:events");
 const { after, before, test } = require("node:test");
 const express = require("express");
 const jwt = require("jsonwebtoken");
-const { Types } = require("mongoose");
+const { Types, connection } = require("mongoose");
+const Schedule = require("../models/Schedule");
+const Admin = require("../models/Admin");
 const Customer = require("../models/Customer");
 const NutritionPlan = require("../models/NutritionPlan");
 const nutritionPlanRoutes = require("../routes/nutritionPlanRoutes");
@@ -31,6 +33,7 @@ function request(method, path = "", token = authorization) {
 }
 
 function mockPlans(t, rows) {
+  t.mock.method(Admin, "exists", async () => ({ active: true }));
   const stored = new Map(rows.map(row => [String(row._id), row]));
   t.mock.method(NutritionPlan.collection, "find", () => ({
     toArray: async () => Array.from(stored.values(), row => ({ ...row }))
@@ -82,7 +85,16 @@ test("authenticated DELETE targets one MongoDB plan and it remains absent from a
   const target = plan("target.pdf", { customerId: patient._id });
   const sibling = plan("sibling.pdf", { customerId: patient._id });
   const stored = mockPlans(t, [target, sibling]);
-  const deletion = t.mock.method(NutritionPlan.collection, "findOneAndDelete", async filter => {
+  const session = new (class { inTransaction() { return true; } })();
+  t.mock.method(connection, "transaction", callback => callback(session));
+  const disable = t.mock.method(Schedule, "updateMany", async (filter, updates, options) => {
+    assert.deepEqual(filter, { planId: String(target._id), enabled: true });
+    assert.deepEqual(updates, { $set: { enabled: false } });
+    assert.equal(options.session, session);
+    return { modifiedCount: 1 };
+  });
+  const deletion = t.mock.method(NutritionPlan.collection, "findOneAndDelete", async (filter, options) => {
+    assert.equal(options.session, session);
     assert.deepEqual(filter, { _id: target._id });
     const row = stored.get(String(filter._id)) || null;
     stored.delete(String(filter._id));
@@ -95,7 +107,8 @@ test("authenticated DELETE targets one MongoDB plan and it remains absent from a
   assert.equal((await (await request("GET")).json()).length, 2);
   const deleted = await request("DELETE", path);
   assert.equal(deleted.status, 200);
-  assert.equal((await deleted.json()).deletedPlanId, String(target._id));
+  assert.deepEqual(await deleted.json(), { deletedPlanId: String(target._id), disabledSchedules: 1 });
+  assert.equal(disable.mock.callCount(), 1);
   assert.equal(deletion.mock.callCount(), 1);
 
   const refreshed = await request("GET");
@@ -107,6 +120,8 @@ test("authenticated DELETE targets one MongoDB plan and it remains absent from a
 });
 
 test("database deletion errors return a failure and never acknowledge a deletion", async t => {
+  t.mock.method(Admin, "exists", async () => ({ active: true }));
+  t.mock.method(connection, "transaction", callback => callback({ inTransaction: () => true }));
   t.mock.method(NutritionPlan.collection, "findOneAndDelete", async () => {
     throw Error("private database details");
   });

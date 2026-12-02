@@ -31,6 +31,14 @@ const reminderLogSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+    dueAt: Date,
+    expiresAt: Date,
+    nextAttemptAt: Date,
+    scheduleUpdatedAt: Date,
+    onceOccurrence: Boolean,
+    occurrenceKey: String,
+    dispatchState: { type: String, enum: ["queued", "attempted"] },
+    attemptCount: Number,
     whatsappAttemptedAt: Date,
     sentAt: Date,
     deliveredAt: Date,
@@ -47,6 +55,19 @@ const reminderLogSchema = new mongoose.Schema(
 
 reminderLogSchema.index({ scheduleId: 1, dateKey: 1 }, { unique: true });
 
+reminderLogSchema.index({ scheduleId: 1, onceOccurrence: 1 }, {
+  unique: true, partialFilterExpression: { onceOccurrence: true }
+});
+reminderLogSchema.index({ customerId: 1, dateKey: 1 });
+reminderLogSchema.index({ occurrenceKey: 1 }, {
+  unique: true, partialFilterExpression: { occurrenceKey: { $type: "string" } }
+});
+reminderLogSchema.index({ dispatchState: 1, nextAttemptAt: 1 }, {
+  partialFilterExpression: { dispatchState: "queued", status: "pending" }
+});
+reminderLogSchema.index({ dispatchState: 1, expiresAt: 1 }, {
+  partialFilterExpression: { dispatchState: "queued", status: "pending" }
+});
 
 reminderLogSchema.index({ whatsappMessageId: 1 }, {
   partialFilterExpression: { whatsappMessageId: { $type: "string" } }
