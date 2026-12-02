@@ -88,8 +88,8 @@ after(async () => {
   if (server) await new Promise(resolve => server.close(resolve));
 });
 
-function request(method, path, { body, authorization, signature } = {}) {
-  const headers = {};
+function request(method, path, { body, authorization, signature, extraHeaders } = {}) {
+  const headers = { ...extraHeaders };
   if (body) Object.assign(headers, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) });
   if (authorization) headers.Authorization = authorization;
   if (signature) headers["X-Hub-Signature-256"] = signature;
@@ -181,6 +181,63 @@ test("webhook verifies the exact challenge and rejects an incorrect token", asyn
   const base = webhookPath + "?hub.mode=subscribe&hub.challenge=" + challenge + "&hub.verify_token=";
   assert.deepEqual(await request("GET", base + "test-verify-token"), { status: 200, text: challenge });
   assert.equal((await request("GET", base + "wrong")).status, 403);
+});
+
+test("GET and POST emit one safe webhook log per completed request", async t => {
+  const logger = t.mock.method(console, "info", () => {});
+  const verifyToken = process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN;
+  const challenge = "789456123";
+  const verificationUrl = webhookPath + "?hub.mode=subscribe&hub.challenge=" + challenge + "&hub.verify_token=";
+  assert.equal((await request("GET", verificationUrl + verifyToken)).status, 200);
+  assert.equal((await request("GET", verificationUrl + "wrong-token")).status, 403);
+
+  const incoming = {
+    object: "whatsapp_business_account",
+    entry: [{ changes: [{ field: "messages", value: {
+      metadata: { phone_number_id: "12345" },
+      messages: [{ from: testNumber, text: { body: "private message text" } }]
+    } }] }]
+  };
+  // Signing the whitespace and newlines ensures the mounted route receives the original bytes.
+  const body = JSON.stringify(incoming, null, 2) + "\n";
+  const signature = signatureFor(body);
+  assert.equal((await request("POST", webhookPath, { body, signature })).status, 200);
+  assert.equal((await request("POST", webhookPath, { body: body.trim(), signature })).status, 403);
+  const invalidJson = "{broken";
+  assert.equal((await request("POST", webhookPath, {
+    body: invalidJson, signature: signatureFor(invalidJson)
+  })).status, 400);
+  assert.equal((await request("POST", webhookPath, {
+    body, signature, extraHeaders: { "Content-Encoding": "gzip" }
+  })).status, 415);
+  assert.equal((await postStatuses([callback("delivered", 300, "wamid.log_test")], "other-sender")).status, 200);
+  t.mock.method(ReminderLog, "bulkWrite", async () => { throw Error("private database details"); });
+  assert.equal((await postStatuses([callback("delivered", 300)])).status, 503);
+
+  const expected = [
+    ["GET", "not_applicable", "verification", "accepted", 200],
+    ["GET", "not_applicable", "verification", "rejected", 403],
+    ["POST", "valid", "incoming_message", "accepted", 200],
+    ["POST", "invalid", "unknown", "rejected", 403],
+    ["POST", "valid", "unknown", "rejected", 400],
+    ["POST", "not_checked", "unknown", "rejected", 415],
+    ["POST", "valid", "message_status", "accepted", 200],
+    ["POST", "valid", "message_status", "rejected", 503]
+  ];
+  assert.equal(logger.mock.callCount(), expected.length);
+  for (const [index, call] of logger.mock.calls.entries()) {
+    const [tag, line] = call.arguments;
+    assert.equal(tag, "[WhatsApp webhook]");
+    const { timestamp, ...fields } = JSON.parse(line);
+    assert.equal(new Date(timestamp).toISOString(), timestamp);
+    const [method, signatureValidation, eventType, outcome, status] = expected[index];
+    assert.deepEqual(fields, { method, path: webhookPath, signatureValidation, eventType, outcome, status });
+    for (const sensitive of [verifyToken, "wrong-token", challenge, signature, testNumber,
+      "private message text", "private database details", "wamid.log_test",
+      process.env.WHATSAPP_APP_SECRET, process.env.WHATSAPP_TOKEN]) {
+      assert.equal(line.includes(sensitive), false);
+    }
+  }
 });
 
 test("webhook rejects missing, invalid and changed-body signatures", async t => {
