@@ -313,37 +313,103 @@ test("sender defaults to disabled and performs no provider call", async t => {
   }
 });
 
-test("manual send requires a current active admin and an allowlisted recipient", async t => {
+test("manual hello_world send requires a current active admin and ignores the legacy allowlist", async t => {
   const exists = t.mock.method(Admin, "exists", async () => null);
-  const fetch = t.mock.method(global, "fetch", async () => new Response(JSON.stringify({
+  const fetch = t.mock.method(global, "fetch", async () => Response.json({
     messages: [{ id: messageId }], contacts: [{ input: "private recipient data" }]
-  }), { status: 200 }));
+  }));
   const authorization = adminAuthorization();
-  const body = JSON.stringify({ sendNumber: "+1 (555) 010-2030", message: "test" });
-  assert.equal((await request("POST", sendPath, { body })).status, 401);
-  assert.equal((await request("POST", sendPath, { body, authorization })).status, 403);
-  exists.mock.mockImplementation(async () => ({ _id: adminId }));
-  const forbiddenBody = JSON.stringify({ sendNumber: "15550102031", message: "test" });
-  assert.equal((await request("POST", sendPath, { body: forbiddenBody, authorization })).status, 403);
-  assert.equal((await request("POST", sendPath, { body, authorization })).status, 503);
-  assert.equal(fetch.mock.callCount(), 0);
-
+  const body = JSON.stringify({ sendNumber: "+1 (555) 010-2031" });
   const allowlist = process.env.WHATSAPP_TEST_RECIPIENT_ALLOWLIST;
+  process.env.WHATSAPP_TEMPLATE_NAME = "hello_world";
+  process.env.WHATSAPP_TEMPLATE_LANGUAGE = "en_US";
   process.env.WHATSAPP_SEND_ENABLED = "true";
-  process.env.WHATSAPP_TEMPLATE_NAME = "sample_template";
   try {
-    process.env.WHATSAPP_TEST_RECIPIENT_ALLOWLIST = "";
+    assert.equal((await request("POST", sendPath, { body })).status, 401);
+    assert.equal((await request("POST", sendPath, { body, authorization: "Bearer invalid" })).status, 401);
     assert.equal((await request("POST", sendPath, { body, authorization })).status, 403);
     assert.equal(fetch.mock.callCount(), 0);
-    process.env.WHATSAPP_TEST_RECIPIENT_ALLOWLIST = allowlist;
-    const response = await request("POST", sendPath, { body, authorization });
-    assert.equal(response.status, 200);
-    assert.deepEqual(JSON.parse(response.text), { success: true, whatsappMessageId: messageId });
-    assert.equal(fetch.mock.callCount(), 1);
+    assert.deepEqual(exists.mock.calls[0].arguments[0], { _id: adminId, role: "admin", active: true });
+
+    exists.mock.mockImplementation(async () => ({ _id: adminId }));
+    for (const legacyAllowlist of [allowlist, ""]) {
+      process.env.WHATSAPP_TEST_RECIPIENT_ALLOWLIST = legacyAllowlist;
+      const response = await request("POST", sendPath, { body, authorization });
+      assert.equal(response.status, 200);
+      assert.deepEqual(JSON.parse(response.text), { success: true, whatsappMessageId: messageId });
+    }
+    assert.equal(fetch.mock.callCount(), 2);
+    const payload = JSON.parse(fetch.mock.calls[0].arguments[1].body);
+    assert.equal(payload.to, "15550102031");
+    assert.equal(payload.type, "template");
+    assert.deepEqual(payload.template, { name: "hello_world", language: { code: "en_US" } });
+
+    process.env.WHATSAPP_SEND_ENABLED = "false";
+    const disabled = await request("POST", sendPath, { body, authorization });
+    assert.equal(disabled.status, 503);
+    assert.equal(fetch.mock.callCount(), 2);
   } finally {
     process.env.WHATSAPP_SEND_ENABLED = "false";
     process.env.WHATSAPP_TEMPLATE_NAME = "";
+    process.env.WHATSAPP_TEMPLATE_LANGUAGE = "en_GB";
     process.env.WHATSAPP_TEST_RECIPIENT_ALLOWLIST = allowlist;
+  }
+});
+
+test("manual sends reject missing, malformed, or out-of-range recipient numbers", async t => {
+  t.mock.method(Admin, "exists", async () => ({ _id: adminId }));
+  const fetch = t.mock.method(global, "fetch", async () => { throw Error("Unexpected provider request"); });
+  process.env.WHATSAPP_SEND_ENABLED = "true";
+  process.env.WHATSAPP_TEMPLATE_NAME = "hello_world";
+  try {
+    for (const sendNumber of [undefined, "letters", "123456", "01234567890", "1234567890123456", 15550102031]) {
+      const response = await request("POST", sendPath, {
+        body: JSON.stringify({ sendNumber }),
+        authorization: adminAuthorization()
+      });
+      assert.equal(response.status, 400);
+    }
+    assert.equal(fetch.mock.callCount(), 0);
+  } finally {
+    process.env.WHATSAPP_SEND_ENABLED = "false";
+    process.env.WHATSAPP_TEMPLATE_NAME = "";
+  }
+});
+
+test("manual sends format four configured template BODY parameters and sanitize Meta errors", async t => {
+  t.mock.method(Admin, "exists", async () => ({ _id: adminId }));
+  const fetch = t.mock.method(global, "fetch", async () => Response.json({ messages: [{ id: messageId }] }));
+  const templateVariables = ["Test Patient", "Morning activity", "Drink water, then rest", "09:00 AM"];
+  const authorization = adminAuthorization();
+  const body = JSON.stringify({ sendNumber: testNumber, templateVariables });
+  process.env.WHATSAPP_SEND_ENABLED = "true";
+  process.env.WHATSAPP_TEMPLATE_NAME = "nutricare_reminder";
+  try {
+    const invalid = await request("POST", sendPath, {
+      authorization,
+      body: JSON.stringify({ sendNumber: testNumber, templateVariables: [42] })
+    });
+    assert.equal(invalid.status, 400);
+    assert.equal(fetch.mock.callCount(), 0);
+
+    const response = await request("POST", sendPath, { authorization, body });
+    assert.equal(response.status, 200);
+    const payload = JSON.parse(fetch.mock.calls[0].arguments[1].body);
+    assert.deepEqual(payload.template, {
+      name: "nutricare_reminder",
+      language: { code: "en_GB" },
+      components: [{ type: "body", parameters: templateVariables.map(text => ({ type: "text", text })) }]
+    });
+
+    fetch.mock.mockImplementation(async () => Response.json(
+      { error: { message: "private Meta details" } }, { status: 400 }
+    ));
+    const rejected = await request("POST", sendPath, { authorization, body });
+    assert.equal(rejected.status, 502);
+    assert.deepEqual(JSON.parse(rejected.text), { success: false, error: "Meta rejected the WhatsApp message." });
+  } finally {
+    process.env.WHATSAPP_SEND_ENABLED = "false";
+    process.env.WHATSAPP_TEMPLATE_NAME = "";
   }
 });
 
