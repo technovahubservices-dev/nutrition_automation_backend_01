@@ -26,6 +26,43 @@ class WhatsAppSendError extends Error {
   }
 }
 
+// Graph error text can echo recipient data or template values. Use fixed descriptions.
+const META_ERROR_MESSAGES = new Map([
+  [100, "Invalid Graph API parameter."],
+  [190, "Meta access token invalid or expired."],
+  [130429, "WhatsApp throughput limit reached."],
+  [131008, "Required parameter is missing."],
+  [131009, "Parameter value is invalid."],
+  [131026, "Message undeliverable."],
+  [132000, "Template parameter count does not match."],
+  [132001, "Template not found for the specified name and language."],
+  [132005, "Translated template text is too long."],
+  [132012, "Template parameter format does not match."],
+  [132015, "Message template is paused."],
+  [132016, "Message template is disabled."]
+]);
+
+function logMetaFailure(reason, response, metaError, sensitiveValues) {
+  const code = Number.isSafeInteger(metaError?.code) ? metaError.code : null;
+  const subcode = Number.isSafeInteger(metaError?.error_subcode) ? metaError.error_subcode : null;
+  const traceId = metaError?.fbtrace_id || response?.headers.get("x-fb-trace-id");
+  const safeTraceId = typeof traceId === "string"
+    && /^[a-z][a-z0-9_-]{5,63}$/i.test(traceId)
+    && !/\d{7,}/.test(traceId)
+    && !sensitiveValues.some(value => value && traceId.includes(value))
+    ? traceId : null;
+
+  console.warn("[WhatsApp] Meta send failed", JSON.stringify({
+    reason,
+    httpStatus: response?.status ?? null,
+    metaErrorCode: code,
+    metaErrorMessage: META_ERROR_MESSAGES.get(code)
+      ?? (typeof metaError?.message === "string" ? "Provider error text withheld." : null),
+    metaErrorSubcode: subcode,
+    metaTraceId: safeTraceId
+  }));
+}
+
 function buildTemplateParameters(templateName, templateVariables) {
   if (templateName === NAMED_REMINDER_TEMPLATE) {
     const isOrderedList = Array.isArray(templateVariables);
@@ -103,6 +140,8 @@ async function sendWhatsAppMessage({
     }
   };
 
+  const sensitiveValues = [token, process.env.WHATSAPP_APP_SECRET, to, ...parameters.map(({ text }) => text)];
+  const signal = AbortSignal.timeout(SEND_TIMEOUT_MS);
   let response;
   try {
     response = await fetch(
@@ -115,23 +154,35 @@ async function sendWhatsAppMessage({
         },
         body: JSON.stringify(payload),
         redirect: "error",
-        signal: AbortSignal.timeout(SEND_TIMEOUT_MS)
+        signal
       }
     );
   } catch {
+    logMetaFailure(signal.aborted ? "request_timeout" : "transport_error", null, null, sensitiveValues);
     throw new WhatsAppSendError("unconfirmed", "WhatsApp send outcome could not be confirmed.", 502, true);
   }
 
+  let data;
+  let bodyError;
+  try {
+    data = await response.json();
+  } catch (error) {
+    bodyError = signal.aborted ? "response_timeout"
+      : error instanceof SyntaxError ? "invalid_json_response" : "unreadable_response";
+  }
+
   if (!response.ok) {
+    logMetaFailure(bodyError || "http_error", response, data?.error, sensitiveValues);
     if (response.status >= 400 && response.status < 500 && response.status !== 408) {
       throw new WhatsAppSendError("rejected", "Meta rejected the WhatsApp message.", 502);
     }
     throw new WhatsAppSendError("unconfirmed", "WhatsApp send outcome could not be confirmed.", 502, true);
   }
 
-  const data = await response.json().catch(() => null);
   const whatsappMessageId = data?.messages?.[0]?.id;
   if (!isWhatsAppMessageId(whatsappMessageId)) {
+    const reason = bodyError || (whatsappMessageId == null ? "missing_message_id" : "invalid_message_id");
+    logMetaFailure(reason, response, data?.error, sensitiveValues);
     throw new WhatsAppSendError("unconfirmed", "WhatsApp send outcome could not be confirmed.", 502, true);
   }
   return { whatsappMessageId };

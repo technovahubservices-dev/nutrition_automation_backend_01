@@ -512,6 +512,105 @@ test("sender honors template language precedence and emits only sanitized errors
   }
 });
 
+test("Meta acceptance returns the WhatsApp message ID without logging response data", async t => {
+  const logger = t.mock.method(console, "warn", () => {});
+  const acceptedId = "wamid.HBgMNTU1MDEwMjAzMRUCABEYEjEyMzQ1Njc4OTA=";
+  t.mock.method(global, "fetch", async () => Response.json({
+    messaging_product: "whatsapp",
+    contacts: [{ input: testNumber, wa_id: testNumber }],
+    messages: [{ id: acceptedId, message_status: "accepted" }]
+  }));
+  process.env.WHATSAPP_SEND_ENABLED = "true";
+  try {
+    assert.deepEqual(await sendWhatsAppMessage({ sendNumber: testNumber, templateName: "hello_world" }), {
+      whatsappMessageId: acceptedId
+    });
+    assert.equal(logger.mock.callCount(), 0);
+  } finally {
+    process.env.WHATSAPP_SEND_ENABLED = "false";
+  }
+});
+
+test("Meta failures log diagnostic fields without leaking provider or request text", async t => {
+  const logger = t.mock.method(console, "warn", () => {});
+  const privateMessage = "Private meal reminder text";
+  const providerText = [
+    process.env.WHATSAPP_TOKEN, process.env.WHATSAPP_APP_SECRET, testNumber, privateMessage
+  ].join(" ");
+  const fetch = t.mock.method(global, "fetch", async () => Response.json({
+    error: {
+      message: providerText, code: 132012, error_subcode: 2494073, fbtrace_id: "Az8or2yhqkZfEZ-_4Qn_Bam",
+      error_data: { details: providerText }
+    }
+  }, { status: 400 }));
+  process.env.WHATSAPP_SEND_ENABLED = "true";
+
+  const send = () => sendWhatsAppMessage({
+    sendNumber: testNumber,
+    templateName: "holistic_health_reminder",
+    templateLanguage: "en_US",
+    templateVariables: ["Test Patient", "Morning", privateMessage, "09:00 AM"]
+  });
+  try {
+    await assert.rejects(send(), {
+      code: "rejected", status: 502, ambiguous: false, message: "Meta rejected the WhatsApp message."
+    });
+    const [tag, log] = logger.mock.calls[0].arguments;
+    assert.equal(tag, "[WhatsApp] Meta send failed");
+    assert.deepEqual(JSON.parse(log), {
+      reason: "http_error", httpStatus: 400, metaErrorCode: 132012,
+      metaErrorMessage: "Template parameter format does not match.", metaErrorSubcode: 2494073,
+      metaTraceId: "Az8or2yhqkZfEZ-_4Qn_Bam"
+    });
+
+    fetch.mock.mockImplementation(async () => Response.json({
+      error: { message: providerText, code: 999999, fbtrace_id: process.env.WHATSAPP_TOKEN }
+    }, { status: 502 }));
+    await assert.rejects(send(), { code: "unconfirmed", status: 502, ambiguous: true });
+    assert.deepEqual(JSON.parse(logger.mock.calls[1].arguments[1]), {
+      reason: "http_error", httpStatus: 502, metaErrorCode: 999999,
+      metaErrorMessage: "Provider error text withheld.", metaErrorSubcode: null, metaTraceId: null
+    });
+
+    for (const call of logger.mock.calls) {
+      const output = call.arguments.join(" ");
+      for (const sensitive of [process.env.WHATSAPP_TOKEN, process.env.WHATSAPP_APP_SECRET, testNumber, privateMessage]) {
+        assert.equal(output.includes(sensitive), false);
+      }
+    }
+  } finally {
+    process.env.WHATSAPP_SEND_ENABLED = "false";
+  }
+});
+
+test("unconfirmed Meta sends distinguish missing IDs, invalid IDs, unreadable JSON, and transport failures", async t => {
+  const logger = t.mock.method(console, "warn", () => {});
+  const fetch = t.mock.method(global, "fetch", async () => {});
+  const traceId = "Az8or2yhqkZfEZ-_4Qn_Bam";
+  const cases = [
+    [() => Response.json({}, { headers: { "x-fb-trace-id": traceId } }), "missing_message_id", 200, traceId],
+    [() => Response.json({ messages: [{ id: testNumber }] }), "invalid_message_id", 200, null],
+    [() => new Response("<html>upstream error</html>", { status: 502 }), "invalid_json_response", 502, null],
+    [() => { throw Error("private transport failure"); }, "transport_error", null, null]
+  ];
+  process.env.WHATSAPP_SEND_ENABLED = "true";
+  try {
+    for (const [reply, reason, httpStatus, metaTraceId] of cases) {
+      fetch.mock.mockImplementation(async () => reply());
+      await assert.rejects(
+        sendWhatsAppMessage({ sendNumber: testNumber, templateName: "hello_world" }),
+        { code: "unconfirmed", status: 502, ambiguous: true }
+      );
+      assert.deepEqual(JSON.parse(logger.mock.calls.at(-1).arguments[1]), {
+        reason, httpStatus, metaErrorCode: null, metaErrorMessage: null, metaErrorSubcode: null, metaTraceId
+      });
+    }
+    assert.equal(logger.mock.callCount(), cases.length);
+  } finally {
+    process.env.WHATSAPP_SEND_ENABLED = "false";
+  }
+});
+
 test("scheduler preserves plan-day text, honors opt-in, and deduplicates legacy and ambiguous attempts", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-01T03:30:00.000Z") });
   const schedule = {

@@ -146,14 +146,18 @@ const processSchedules = async () => {
 
           result = await sendWhatsAppMessage({ sendNumber, templateVariables, callbackData });
         } catch (error) {
+          const sendError = error instanceof WhatsAppSendError ? error : null;
+          console.warn("[Scheduler] WhatsApp send did not complete with a confirmed message ID.", JSON.stringify({
+            code: sendError?.code ?? "unexpected_error",
+            ambiguous: sendError?.ambiguous ?? true
+          }));
           // A pending row still holds the unique occurrence after an unconfirmed send.
-          if (error instanceof WhatsAppSendError && !error.ambiguous) {
+          if (sendError && !sendError.ambiguous) {
             await ReminderLog.updateOne(
               { _id: reminder._id, status: "pending", whatsappMessageId: null },
-              { $set: { status: "failed", failedAt: new Date(), failureReason: error.message } }
+              { $set: { status: "failed", failedAt: new Date(), failureReason: sendError.message } }
             );
           }
-          console.warn("[Scheduler] WhatsApp send did not complete with a confirmed message ID.");
           continue;
         }
 
