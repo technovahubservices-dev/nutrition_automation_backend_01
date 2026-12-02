@@ -2,6 +2,7 @@
 const Schedule = require("../models/Schedule");
 const ReminderLog = require("../models/ReminderLog");
 const {
+  NAMED_REMINDER_TEMPLATE,
   isWhatsAppSendEnabled,
   sendWhatsAppMessage,
   WhatsAppSendError
@@ -137,7 +138,7 @@ const processSchedules = async () => {
         try {
           const parameterMode = process.env.WHATSAPP_REMINDER_TEMPLATE_MESSAGE_PARAMETER;
           let templateVariables;
-          if (parameterMode === "4") {
+          if (process.env.WHATSAPP_TEMPLATE_NAME?.trim() === NAMED_REMINDER_TEMPLATE || parameterMode === "4") {
             templateVariables = [customer.name, schedule.activity, message, schedule.time];
           } else if (parameterMode === "true") {
             templateVariables = [message];

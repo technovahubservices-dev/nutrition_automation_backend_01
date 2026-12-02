@@ -1,4 +1,6 @@
 const SEND_TIMEOUT_MS = 10_000;
+const NAMED_REMINDER_TEMPLATE = "holistic_health_reminder";
+const REMINDER_PARAMETER_NAMES = ["patient_name", "activity", "reminder_message", "scheduled_time"];
 
 function normalizeMobileNo(value) {
   const number = typeof value === "string" ? value.trim() : "";
@@ -24,7 +26,31 @@ class WhatsAppSendError extends Error {
   }
 }
 
-function buildTemplateParameters(templateVariables) {
+function buildTemplateParameters(templateName, templateVariables) {
+  if (templateName === NAMED_REMINDER_TEMPLATE) {
+    const isOrderedList = Array.isArray(templateVariables);
+    const isNamedObject = templateVariables !== null && typeof templateVariables === "object" && !isOrderedList;
+    const values = isOrderedList
+      ? templateVariables
+      : REMINDER_PARAMETER_NAMES.map(name => isNamedObject && Object.hasOwn(templateVariables, name)
+        ? templateVariables[name] : undefined);
+    if (values.length !== REMINDER_PARAMETER_NAMES.length
+        || (isNamedObject && Object.keys(templateVariables).length !== REMINDER_PARAMETER_NAMES.length)
+        || values.some(value => typeof value !== "string" || !value.trim())) {
+      throw new WhatsAppSendError(
+        "template_parameters",
+        "The reminder template requires four non-empty text values: " + REMINDER_PARAMETER_NAMES.join(", ") + ".",
+        400
+      );
+    }
+    return REMINDER_PARAMETER_NAMES.map((parameter_name, index) => ({
+      type: "text", parameter_name, text: values[index]
+    }));
+  }
+
+  if (templateVariables && typeof templateVariables === "object" && !Array.isArray(templateVariables)) {
+    throw new WhatsAppSendError("template_parameters", "This template requires positional values.", 400);
+  }
   if (!templateVariables) return [];
   const values = Array.isArray(templateVariables)
     ? templateVariables
@@ -63,7 +89,7 @@ async function sendWhatsAppMessage({
     throw new WhatsAppSendError("configuration", "A WhatsApp template is required.", 503);
   }
 
-  const parameters = buildTemplateParameters(templateVariables);
+  const parameters = buildTemplateParameters(name, templateVariables);
   const payload = {
     messaging_product: "whatsapp",
     recipient_type: "individual",
@@ -112,6 +138,7 @@ async function sendWhatsAppMessage({
 }
 
 module.exports = {
+  NAMED_REMINDER_TEMPLATE,
   isWhatsAppMessageId,
   isWhatsAppSendEnabled,
   normalizeMobileNo,

@@ -18,7 +18,9 @@ router.post("/send", authMiddleware, requireActiveAdmin, async (req, res) => {
 
   if ([message, templateName, templateLanguage].some(value => value != null && typeof value !== "string")
       || (templateVariables != null && typeof templateVariables !== "string"
-          && !(Array.isArray(templateVariables) && templateVariables.every(value => typeof value === "string")))) {
+          && !(Array.isArray(templateVariables)
+            ? templateVariables.every(value => typeof value === "string")
+            : typeof templateVariables === "object"))) {
     return res.status(400).json({ success: false, error: "Invalid WhatsApp test message." });
   }
 

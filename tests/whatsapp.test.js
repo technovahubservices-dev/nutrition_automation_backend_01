@@ -413,6 +413,57 @@ test("manual sends format four configured template BODY parameters and sanitize 
   }
 });
 
+test("manual approved reminder sends four named Meta BODY values and rejects invalid mappings", async t => {
+  t.mock.method(Admin, "exists", async () => ({ _id: adminId }));
+  const fetch = t.mock.method(global, "fetch", async () => Response.json({ messages: [{ id: messageId }] }));
+  const authorization = adminAuthorization();
+  const namedValues = {
+    scheduled_time: "09:00 AM",
+    reminder_message: "Drink water, then rest",
+    activity: "Morning activity",
+    patient_name: "Test Patient"
+  };
+  const orderedValues = ["Test Patient", "Morning activity", "Drink water, then rest", "09:00 AM"];
+  const send = templateVariables => request("POST", sendPath, {
+    authorization, body: JSON.stringify({ sendNumber: testNumber, templateVariables })
+  });
+  process.env.WHATSAPP_SEND_ENABLED = "true";
+  process.env.WHATSAPP_TEMPLATE_NAME = "holistic_health_reminder";
+  process.env.WHATSAPP_TEMPLATE_LANGUAGE = "en_US";
+  try {
+    const { patient_name, ...incomplete } = namedValues;
+    for (const invalid of [undefined, orderedValues.slice(1), incomplete,
+      { ...incomplete, name: patient_name }, { ...namedValues, extra: "unexpected" },
+      { ...namedValues, activity: " " }]) {
+      assert.equal((await send(invalid)).status, 400);
+    }
+    assert.equal(fetch.mock.callCount(), 0);
+
+    for (const input of [namedValues, orderedValues]) {
+      assert.equal((await send(input)).status, 200);
+    }
+    const payloads = fetch.mock.calls.map(call => JSON.parse(call.arguments[1].body).template);
+    assert.deepEqual(payloads[0], {
+      name: "holistic_health_reminder",
+      language: { code: "en_US" },
+      components: [{
+        type: "body",
+        parameters: [
+          { type: "text", parameter_name: "patient_name", text: "Test Patient" },
+          { type: "text", parameter_name: "activity", text: "Morning activity" },
+          { type: "text", parameter_name: "reminder_message", text: "Drink water, then rest" },
+          { type: "text", parameter_name: "scheduled_time", text: "09:00 AM" }
+        ]
+      }]
+    });
+    assert.deepEqual(payloads[1], payloads[0]);
+  } finally {
+    process.env.WHATSAPP_SEND_ENABLED = "false";
+    process.env.WHATSAPP_TEMPLATE_NAME = "";
+    process.env.WHATSAPP_TEMPLATE_LANGUAGE = "en_GB";
+  }
+});
+
 test("sender and manual route fail closed when only free text is supplied", async t => {
   t.mock.method(Admin, "exists", async () => ({ _id: adminId }));
   const fetch = t.mock.method(global, "fetch", async () => { throw Error("Unexpected provider request"); });
@@ -520,7 +571,7 @@ test("scheduler preserves plan-day text, honors opt-in, and deduplicates legacy 
   }
 });
 
-test("scheduler sends ordered template parameters even with no manual test recipients", async t => {
+test("scheduler sends positional and named parameters even with no manual test recipients", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-01T03:30:00.000Z") });
   const schedule = {
     _id: "four-parameters",
@@ -569,7 +620,27 @@ test("scheduler sends ordered template parameters even with no manual test recip
     await processSchedules();
     assert.equal(payloads.length, 2);
     assert.equal(payloads[1].template.components, undefined);
+
+    process.env.WHATSAPP_TEMPLATE_NAME = "holistic_health_reminder";
+    process.env.WHATSAPP_TEMPLATE_LANGUAGE = "en_US";
+    await processSchedules();
+    assert.equal(payloads.length, 3);
+    assert.deepEqual(payloads[2].template, {
+      name: "holistic_health_reminder",
+      language: { code: "en_US" },
+      components: [{
+        type: "body",
+        parameters: [
+          { type: "text", parameter_name: "patient_name", text: "Test Patient" },
+          { type: "text", parameter_name: "activity", text: "Morning activity" },
+          { type: "text", parameter_name: "reminder_message", text: "Second day reminder" },
+          { type: "text", parameter_name: "scheduled_time", text: "09:00 AM" }
+        ]
+      }]
+    });
+    assert.equal(payloads[2].biz_opaque_callback_data, "nutricare-reminder:" + reminderId);
   } finally {
+    process.env.WHATSAPP_TEMPLATE_LANGUAGE = "en_GB";
     process.env.WHATSAPP_TEST_RECIPIENT_ALLOWLIST = allowlist;
     process.env.WHATSAPP_SEND_ENABLED = "false";
     process.env.WHATSAPP_TEMPLATE_NAME = "";
