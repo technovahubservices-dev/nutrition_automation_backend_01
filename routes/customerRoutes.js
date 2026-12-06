@@ -4,6 +4,7 @@ const mongoose = require("mongoose");
 const Customer = require("../models/Customer");
 const authMiddleware = require("../middleware/authMiddleware");
 const requireActiveAdmin = require("../middleware/requireActiveAdmin");
+const { QuestionnaireValidationError, pickCustomerFields, toCustomerUpdate } = require("../utils/healthAssessmentValidation");
 const {
   isWhatsAppSendEnabled,
   sendWhatsAppMessage,
@@ -18,7 +19,7 @@ router.use(authMiddleware, requireActiveAdmin);
 // Create customer
 router.post("/", async (req, res) => {
   try {
-    const customer = await Customer.create(req.body);
+    const customer = await Customer.create(pickCustomerFields(req.body));
 
 
     const optedIn = customer.active && customer.whatsappOptIn === true;
@@ -51,6 +52,9 @@ router.post("/", async (req, res) => {
       whatsapp: whatsappResult
     });
   } catch (error) {
+    if (error instanceof QuestionnaireValidationError || error.name === "ValidationError" || error.name === "CastError") {
+      return res.status(400).json({ message: "Invalid patient or health assessment." });
+    }
     res.status(500).json({
       message: "Failed to create customer"
     });
@@ -60,7 +64,7 @@ router.post("/", async (req, res) => {
 // Get all customers
 router.get("/", async (req, res) => {
   try {
-    const customers = await Customer.find().sort({ createdAt: -1 });
+    const customers = await Customer.find().select("-healthAssessment").sort({ createdAt: -1 });
 
     res.json(customers);
   } catch (error) {
@@ -110,7 +114,7 @@ router.put("/:id", async (req, res) => {
 
     const customer = await Customer.findByIdAndUpdate(
       id,
-      req.body,
+      toCustomerUpdate(pickCustomerFields(req.body, { partial: true })),
       {
         new: true,
         runValidators: true
@@ -128,6 +132,9 @@ router.put("/:id", async (req, res) => {
       customer
     });
   } catch (error) {
+    if (error instanceof QuestionnaireValidationError || error.name === "ValidationError" || error.name === "CastError") {
+      return res.status(400).json({ message: "Invalid patient or health assessment." });
+    }
     res.status(500).json({
       message: "Failed to update customer"
     });

@@ -93,7 +93,10 @@ test("a previously issued JWT loses access to all sensitive route groups when th
     assert.deepEqual(filter, { _id: adminId, role: "admin", active: true });
     return active ? { _id: adminId } : null;
   });
-  const lookup = t.mock.method(Customer, "find", () => ({ sort: async () => [] }));
+  const lookup = t.mock.method(Customer, "find", () => ({
+    select: () => ({ sort: async () => [] }),
+    sort: async () => [],
+  }));
   assert.equal((await request("/customers")).status, 200);
 
   active = false;
