@@ -23,8 +23,10 @@ async function retryLater(job, error) {
         attemptCount,
         nextAttemptAt: nextRetryAt(attemptCount),
         lastError: error?.name === "StorageConfigurationError"
-          ? "Private object storage is not configured."
-          : "Patient document cleanup failed.",
+          ? (error.message || "Private object storage is not configured.").slice(0, 200)
+          : error?.name === "GoogleDriveAuthorizationError"
+            ? "Google Drive authorization is expired or revoked. Reconnect storage."
+            : "Patient document cleanup failed; inspect provider configuration and retry.",
       },
     },
   );
@@ -48,11 +50,19 @@ async function processJob(job) {
     );
   }
 
-  for (const key of job.storageKeys || []) {
-    await storage.deletePrivateDocument(key);
+  for (const fileId of job.driveFileIds || []) {
+    await storage.deletePrivateDocument({ storageProvider: "google-drive", driveFileId: fileId });
     await PatientDeletionJob.updateOne(
-      { _id: job._id, storageKeys: key },
-      { $pull: { storageKeys: key }, $set: { nextAttemptAt: new Date() } },
+      { _id: job._id, driveFileIds: fileId },
+      { $pull: { driveFileIds: fileId }, $set: { nextAttemptAt: new Date() } },
+    );
+  }
+
+  for (const storageKey of job.storageKeys || []) {
+    await storage.deletePrivateDocument({ storageProvider: "s3", storageKey });
+    await PatientDeletionJob.updateOne(
+      { _id: job._id, storageKeys: storageKey },
+      { $pull: { storageKeys: storageKey }, $set: { nextAttemptAt: new Date() } },
     );
   }
 
@@ -95,12 +105,12 @@ async function processPendingPatientDeletions() {
 
 async function cleanDeletingDocuments() {
   const documents = await PatientDocument.find({ status: "deleting" })
-    .select("+storageKey")
+    .select("+driveFileId +storageKey")
     .limit(BATCH_SIZE);
 
   for (const document of documents) {
     try {
-      await storage.deletePrivateDocument(document.storageKey);
+      await storage.deletePrivateDocument(document);
       await PatientDocument.deleteOne({ _id: document._id, status: "deleting" });
     } catch {
       // Keep the hidden metadata row for the next retry.
@@ -113,11 +123,11 @@ async function cleanStaleUploads(now = new Date()) {
   const documents = await PatientDocument.find({
     status: "uploading",
     uploadStartedAt: { $lte: staleBefore },
-  }).select("+storageKey").limit(BATCH_SIZE);
+  }).select("+driveFileId +storageKey").limit(BATCH_SIZE);
 
   for (const document of documents) {
     try {
-      await storage.deletePrivateDocument(document.storageKey);
+      await storage.deletePrivateDocument(document);
       await PatientDocument.deleteOne({ _id: document._id, status: "uploading" });
     } catch {
       // The placeholder remains durable and is retried on the next cleanup scan.

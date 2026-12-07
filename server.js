@@ -8,11 +8,14 @@ const initializeAdmin = require("./utils/initAdmin");
 
 const customerRoutes = require("./routes/customerRoutes");
 const patientDocumentRoutes = require("./routes/patientDocumentRoutes");
+const patientProfilePhotoRoutes = require("./routes/patientProfilePhotoRoutes");
+const googleDriveRoutes = require("./routes/googleDriveRoutes");
 const nutritionPlanRoutes = require("./routes/nutritionPlanRoutes");
 const nutritionPlanUploadRoutes = require("./routes/nutritionPlanUploadRoutes");
 const scheduleRoutes = require("./routes/scheduleRoutes");
 const reminderRoutes = require("./routes/reminderRoutes");
 const authRoutes = require("./routes/authRoutes");
+const contactRoutes = require("./routes/contactRoutes");
 const whatsappRoutes = require("./routes/whatsapproutes");
 const whatsappWebhookRoutes = require("./routes/whatsappWebhookRoutes");
 const ReminderLog = require("./models/ReminderLog");
@@ -31,7 +34,10 @@ app.use(express.json());
 
 // Routes
 app.use("/api/auth", authRoutes);
+app.use("/api/contact-enquiries", contactRoutes);
 app.use("/api/customers/:patientId/documents", patientDocumentRoutes);
+app.use("/api/customers/:patientId/profile-photo", patientProfilePhotoRoutes);
+app.use("/api/google-drive", googleDriveRoutes);
 app.use("/api/customers", customerRoutes);
 app.use("/api/nutrition-plans", nutritionPlanRoutes);
 app.use("/api/nutrition-plans", nutritionPlanUploadRoutes);

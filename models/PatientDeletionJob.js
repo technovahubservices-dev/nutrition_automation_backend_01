@@ -7,6 +7,7 @@ const patientDeletionJobSchema = new mongoose.Schema({
     required: true,
     unique: true,
   },
+  driveFileIds: { type: [String], default: [] },
   storageKeys: { type: [String], default: [] },
   status: { type: String, enum: ["prepared", "pending"], required: true, default: "prepared" },
   attemptCount: { type: Number, required: true, default: 0 },

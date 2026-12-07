@@ -70,7 +70,11 @@ router.get("/", async (req, res) => {
       .select("-healthAssessment")
       .sort({ createdAt: -1 });
 
-    res.json(customers);
+    res.json(customers.map(customer => {
+      const value = customer.toObject ? customer.toObject() : customer;
+      if (customer.toObject) value.profilePhotoUrl = `/api/customers/${customer._id}/profile-photo/content`;
+      return value;
+    }));
   } catch (error) {
     res.status(500).json({
       message: "Failed to get customers"
@@ -101,6 +105,7 @@ router.get("/:id", async (req, res) => {
     delete responseCustomer.deletionPending;
     delete responseCustomer.documentOperationToken;
     delete responseCustomer.documentOperationExpiresAt;
+    responseCustomer.profilePhotoUrl = `/api/customers/${id}/profile-photo/content`;
     res.json(responseCustomer);
   } catch (error) {
     res.status(500).json({
@@ -175,11 +180,12 @@ router.delete("/:id", async (req, res) => {
     const patientDocuments = await PatientDocument.find({
       patientId: id,
       status: { $in: ["uploading", "active", "deleting"] },
-    }).select("+storageKey").lean();
+    }).select("+driveFileId +storageKey").lean();
 
     job = await PatientDeletionJob.create({
       patientId: id,
-      storageKeys: patientDocuments.map(document => document.storageKey),
+      driveFileIds: patientDocuments.filter(document => document.driveFileId && document.storageProvider === "google-drive").map(document => document.driveFileId),
+      storageKeys: patientDocuments.filter(document => !document.driveFileId && (document.storageProvider === "s3" || document.storageProvider === "legacy-s3" || document.storageKey)).map(document => document.storageKey),
       status: "prepared",
       nextAttemptAt: new Date(Date.now() + 60_000),
     });
