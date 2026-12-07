@@ -7,6 +7,7 @@ const connectDB = require("./config/db");
 const initializeAdmin = require("./utils/initAdmin");
 
 const customerRoutes = require("./routes/customerRoutes");
+const patientDocumentRoutes = require("./routes/patientDocumentRoutes");
 const nutritionPlanRoutes = require("./routes/nutritionPlanRoutes");
 const nutritionPlanUploadRoutes = require("./routes/nutritionPlanUploadRoutes");
 const scheduleRoutes = require("./routes/scheduleRoutes");
@@ -30,6 +31,7 @@ app.use(express.json());
 
 // Routes
 app.use("/api/auth", authRoutes);
+app.use("/api/customers/:patientId/documents", patientDocumentRoutes);
 app.use("/api/customers", customerRoutes);
 app.use("/api/nutrition-plans", nutritionPlanRoutes);
 app.use("/api/nutrition-plans", nutritionPlanUploadRoutes);

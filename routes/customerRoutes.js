@@ -2,6 +2,8 @@
 const mongoose = require("mongoose");
 
 const Customer = require("../models/Customer");
+const PatientDocument = require("../models/PatientDocument");
+const PatientDeletionJob = require("../models/PatientDeletionJob");
 const authMiddleware = require("../middleware/authMiddleware");
 const requireActiveAdmin = require("../middleware/requireActiveAdmin");
 const { QuestionnaireValidationError, pickCustomerFields, toCustomerUpdate } = require("../utils/healthAssessmentValidation");
@@ -64,7 +66,9 @@ router.post("/", async (req, res) => {
 // Get all customers
 router.get("/", async (req, res) => {
   try {
-    const customers = await Customer.find().select("-healthAssessment").sort({ createdAt: -1 });
+    const customers = await Customer.find({ deletionPending: { $ne: true } })
+      .select("-healthAssessment")
+      .sort({ createdAt: -1 });
 
     res.json(customers);
   } catch (error) {
@@ -85,15 +89,19 @@ router.get("/:id", async (req, res) => {
       });
     }
 
-    const customer = await Customer.findById(id);
+    const customer = await Customer.findById(id).select("+deletionPending");
 
-    if (!customer) {
+    if (!customer || customer.deletionPending) {
       return res.status(404).json({
         message: "Customer not found"
       });
     }
 
-    res.json(customer);
+    const responseCustomer = customer.toObject ? customer.toObject() : { ...customer };
+    delete responseCustomer.deletionPending;
+    delete responseCustomer.documentOperationToken;
+    delete responseCustomer.documentOperationExpiresAt;
+    res.json(responseCustomer);
   } catch (error) {
     res.status(500).json({
       message: "Failed to get customer"
@@ -112,8 +120,8 @@ router.put("/:id", async (req, res) => {
       });
     }
 
-    const customer = await Customer.findByIdAndUpdate(
-      id,
+    const customer = await Customer.findOneAndUpdate(
+      { _id: id, deletionPending: { $ne: true } },
       toCustomerUpdate(pickCustomerFields(req.body, { partial: true })),
       {
         new: true,
@@ -143,6 +151,7 @@ router.put("/:id", async (req, res) => {
 
 // Delete customer
 router.delete("/:id", async (req, res) => {
+  let job;
   try {
     const { id } = req.params;
 
@@ -152,18 +161,71 @@ router.delete("/:id", async (req, res) => {
       });
     }
 
-    const customer = await Customer.findByIdAndDelete(id);
-
+    const customer = await Customer.findById(id).select("+deletionPending +documentOperationExpiresAt");
     if (!customer) {
       return res.status(404).json({
         message: "Customer not found"
       });
     }
 
-    res.json({
-      message: "Customer deleted successfully"
+    if (customer.deletionPending) {
+      return res.status(202).json({ message: "Patient deletion is already queued." });
+    }
+
+    const patientDocuments = await PatientDocument.find({
+      patientId: id,
+      status: { $in: ["uploading", "active", "deleting"] },
+    }).select("+storageKey").lean();
+
+    job = await PatientDeletionJob.create({
+      patientId: id,
+      storageKeys: patientDocuments.map(document => document.storageKey),
+      status: "prepared",
+      nextAttemptAt: new Date(Date.now() + 60_000),
     });
+
+    const now = new Date();
+    const marked = await Customer.findOneAndUpdate(
+      {
+        _id: id,
+        deletionPending: { $ne: true },
+        $or: [
+          { documentOperationExpiresAt: { $exists: false } },
+          { documentOperationExpiresAt: { $lte: now } },
+        ],
+      },
+      {
+        $set: { deletionPending: true, active: false },
+        $unset: { documentOperationToken: "", documentOperationExpiresAt: "" },
+      },
+      { new: true },
+    ).select("+deletionPending");
+
+    if (!marked) {
+      const current = await Customer.findById(id).select("+deletionPending +documentOperationExpiresAt");
+      await PatientDeletionJob.deleteOne({ _id: job._id, status: "prepared" });
+      if (current?.deletionPending) return res.status(202).json({ message: "Patient deletion is already queued." });
+      return res.status(409).json({ message: "A document upload is in progress. Try deleting the patient again shortly." });
+    }
+
+    await PatientDocument.updateMany(
+      { patientId: id, status: "active" },
+      { $set: { status: "deleting" } },
+    );
+    await PatientDeletionJob.updateOne(
+      { _id: job._id, status: "prepared" },
+      { $set: { status: "pending", nextAttemptAt: new Date() } },
+    );
+
+    return res.status(202).json({ message: "Patient deletion and private document cleanup have been queued." });
   } catch (error) {
+    if (error.code === 11000) {
+      return res.status(202).json({ message: "Patient deletion is already queued." });
+    }
+    if (typeof job !== "undefined" && job) {
+      // The prepared job lets the cleanup worker recover safely if the patient was marked first.
+      return res.status(202).json({ message: "Patient deletion and private document cleanup have been queued." });
+    }
     res.status(500).json({
       message: "Failed to delete customer"
     });

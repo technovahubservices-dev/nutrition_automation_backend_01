@@ -12,6 +12,7 @@ const {
 } = require("./whatsappService");
 const { isCalendarDate, parseScheduleTime } = require("../utils/timeUtils");
 const { findDueTime, catchUpWindowMs } = require("./reminderTiming");
+const { processPendingPatientDeletions } = require("./patientDeletionCleanup");
 
 let schedulerRunning = false;
 
@@ -254,6 +255,7 @@ const processSchedules = async () => {
 const startScheduler = () => {
   console.log("Reminder scheduler started (checks every 5 seconds)");
   cron.schedule("*/5 * * * * *", processSchedules);
+  cron.schedule("*/30 * * * * *", processPendingPatientDeletions);
 };
 
 module.exports = {

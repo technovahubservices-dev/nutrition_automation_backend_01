@@ -66,6 +66,9 @@ const customerSchema = new mongoose.Schema(
     whatsappOptIn: { type: Boolean, default: false },
     timezone: { type: String, default: "Asia/Kolkata" },
     active: { type: Boolean, default: true },
+    deletionPending: { type: Boolean, default: false, select: false },
+    documentOperationToken: { type: String, select: false },
+    documentOperationExpiresAt: { type: Date, select: false },
     healthAssessment: { type: healthAssessmentSchema, default: undefined },
   },
   { timestamps: true }

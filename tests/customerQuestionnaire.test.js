@@ -110,7 +110,7 @@ test("invalid questionnaire numbers and options are rejected without exposing an
 test("patient details returns saved questionnaire only to an active admin", async t => {
   authorize(t);
   const stored = { _id: customerId, ...basePatient, healthAssessment: { age: 36, healthConditions: "Patient supplied answer" } };
-  t.mock.method(Customer, "findById", async () => stored);
+  t.mock.method(Customer, "findById", () => ({ select: async () => stored }));
 
   const unauthenticated = await request(`/${customerId}`, { bearer: null });
   assert.equal(unauthenticated.status, 401);
@@ -120,19 +120,26 @@ test("patient details returns saved questionnaire only to an active admin", asyn
 
   const response = await request(`/${customerId}`);
   assert.equal(response.status, 200);
-  assert.deepEqual((await response.json()).healthAssessment, stored.healthAssessment);
+  const returnedPatient = await response.json();
+  assert.deepEqual(returnedPatient.healthAssessment, stored.healthAssessment);
+  assert.equal(Object.hasOwn(returnedPatient, "deletionPending"), false);
+  assert.equal(Object.hasOwn(returnedPatient, "documentOperationToken"), false);
+  assert.equal(Object.hasOwn(returnedPatient, "documentOperationExpiresAt"), false);
 });
 
 test("patient listing excludes questionnaire answers from the list response", async t => {
   authorize(t);
   let projection;
   const patient = { _id: customerId, ...basePatient };
-  t.mock.method(Customer, "find", () => ({
+  t.mock.method(Customer, "find", filter => {
+    assert.deepEqual(filter, { deletionPending: { $ne: true } });
+    return {
     select(value) {
       projection = value;
       return { sort: async () => [patient] };
     },
-  }));
+    };
+  });
   const response = await request("/");
   assert.equal(response.status, 200);
   assert.equal(projection, "-healthAssessment");
@@ -143,8 +150,8 @@ test("partial questionnaire updates use the existing patient endpoint and preser
   authorize(t);
   let update;
   const stored = { _id: customerId, ...basePatient, healthAssessment: { age: 36, goal: "Sleep better", smokes: false } };
-  t.mock.method(Customer, "findByIdAndUpdate", async (id, changes) => {
-    assert.equal(id, customerId);
+  t.mock.method(Customer, "findOneAndUpdate", async (filter, changes) => {
+    assert.deepEqual(filter, { _id: customerId, deletionPending: { $ne: true } });
     update = changes;
     return { ...stored, ...changes };
   });
@@ -163,8 +170,8 @@ test("null cannot erase an assessment, and later partial updates preserve other 
     stored = { _id: customerId, ...structuredClone(data) };
     return stored;
   });
-  t.mock.method(Customer, "findByIdAndUpdate", async (id, changes) => {
-    assert.equal(id, customerId);
+  t.mock.method(Customer, "findOneAndUpdate", async (filter, changes) => {
+    assert.deepEqual(filter, { _id: customerId, deletionPending: { $ne: true } });
     for (const [path, value] of Object.entries(changes)) {
       if (path.startsWith("healthAssessment.")) {
         stored.healthAssessment ??= {};
@@ -206,7 +213,7 @@ test("null cannot erase an assessment, and later partial updates preserve other 
 test("existing patient edits without questionnaire fields keep working", async t => {
   authorize(t);
   let update;
-  t.mock.method(Customer, "findByIdAndUpdate", async (_id, changes) => {
+  t.mock.method(Customer, "findOneAndUpdate", async (_filter, changes) => {
     update = changes;
     return { _id: customerId, ...basePatient, healthAssessment: { age: 36 }, ...changes };
   });
