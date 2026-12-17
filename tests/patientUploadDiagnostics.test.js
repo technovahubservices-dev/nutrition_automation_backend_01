@@ -18,6 +18,37 @@ const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 let server;
 let baseUrl;
 
+test("profile-photo metadata validates with the Mongoose 9 pre-validation hook", async () => {
+  const document = new PatientDocument({
+    _id: new mongoose.Types.ObjectId(),
+    patientId: new mongoose.Types.ObjectId(),
+    category: "profile-photo",
+    originalFilename: "photo.png",
+    storageProvider: "google-drive",
+    driveFileId: "pending-fixture",
+    mimeType: "image/png",
+    fileSize: pngBytes.length,
+    uploadedAt: new Date(),
+    uploadedBy: new mongoose.Types.ObjectId(),
+    status: "uploading",
+    uploadStartedAt: new Date(),
+  });
+
+  await assert.doesNotReject(document.validate());
+
+  const invalidDocument = new PatientDocument({
+    patientId: new mongoose.Types.ObjectId(),
+    category: "profile-photo",
+    originalFilename: "photo.png",
+    storageProvider: "google-drive",
+    mimeType: "image/png",
+    fileSize: pngBytes.length,
+    uploadedAt: new Date(),
+    status: "uploading",
+  });
+  await assert.rejects(invalidDocument.validate(), /Google Drive documents require a driveFileId/);
+});
+
 before(async () => {
   process.env.JWT_SECRET = secret;
   const app = express();
@@ -65,7 +96,16 @@ test("Drive API failures preserve the public 502 and log safe upstream details",
   const response = await request(`/${patientId}/profile-photo`, { body: uploadForm() });
   assert.equal(response.status, 502);
   assert.deepEqual(await response.json(), { message: "Could not securely store the file." });
-  assert.deepEqual(uploadLog(logger, "storage-upload"), {
+  const log = uploadLog(logger, "storage-upload");
+  assert.deepEqual({
+    event: log.event,
+    stage: log.stage,
+    operation: log.operation,
+    errorClass: log.errorClass,
+    errorCode: log.errorCode,
+    httpStatus: log.httpStatus,
+    upstreamStatus: log.upstreamStatus,
+  }, {
     event: "patient_file_upload_failure",
     stage: "storage-upload",
     operation: "upload-file",
@@ -74,6 +114,9 @@ test("Drive API failures preserve the public 502 and log safe upstream details",
     httpStatus: 502,
     upstreamStatus: 403,
   });
+  assert.equal(log.errorMessage, "Google Drive request failed.");
+  assert.equal("stack" in log, false);
+  assert.match(log.stackLocation, /^[A-Za-z0-9_.-]+\.js:\d+:\d+$/);
   assert.doesNotMatch(JSON.stringify(logger.mock.calls), new RegExp(patientId));
 });
 
@@ -99,7 +142,15 @@ test("database metadata creation failures are staged and do not call storage", a
   const response = await request(`/${patientId}/profile-photo`, { body: uploadForm() });
   assert.equal(response.status, 502);
   assert.equal(put.mock.callCount(), 0);
-  assert.deepEqual(uploadLog(logger, "metadata-create"), {
+  const log = uploadLog(logger, "metadata-create");
+  assert.deepEqual({
+    event: log.event,
+    stage: log.stage,
+    operation: log.operation,
+    errorClass: log.errorClass,
+    errorCode: log.errorCode,
+    httpStatus: log.httpStatus,
+  }, {
     event: "patient_file_upload_failure",
     stage: "metadata-create",
     operation: "PatientDocument.create",
@@ -107,6 +158,25 @@ test("database metadata creation failures are staged and do not call storage", a
     errorCode: "UNCLASSIFIED",
     httpStatus: 502,
   });
+  assert.equal(log.errorMessage, "Internal operation failed.");
+  assert.equal("stack" in log, false);
+  assert.match(log.stackLocation, /^[A-Za-z0-9_.-]+\.js:\d+:\d+$/);
+});
+
+test("metadata TypeErrors preserve a safe message and stack location", async t => {
+  setupRequest(t);
+  t.mock.method(PatientDocument, "create", async () => { throw new TypeError("next is not a function"); });
+  const logger = t.mock.method(console, "error", () => {});
+
+  const response = await request(`/${patientId}/profile-photo`, { body: uploadForm() });
+  assert.equal(response.status, 502);
+  const log = uploadLog(logger, "metadata-create");
+  assert.equal(log.errorClass, "TypeError");
+  assert.equal(log.errorCode, "UNCLASSIFIED");
+  assert.equal(log.errorMessage, "next is not a function");
+  assert.equal("stack" in log, false);
+  assert.match(log.stackLocation, /^[A-Za-z0-9_.-]+\.js:\d+:\d+$/);
+  assert.doesNotMatch(JSON.stringify(logger.mock.calls), new RegExp(patientId));
 });
 
 test("metadata activation failures clean up the new file and temporary row only", async t => {
@@ -128,5 +198,9 @@ test("metadata activation failures clean up the new file and temporary row only"
   assert.equal(response.status, 502);
   assert.equal(deleted.mock.callCount(), 1);
   assert.equal(PatientDocument.find.mock.callCount(), 0);
-  assert.equal(uploadLog(logger, "metadata-activation").errorCode, "UNCLASSIFIED");
+  const log = uploadLog(logger, "metadata-activation");
+  assert.equal(log.errorCode, "UNCLASSIFIED");
+  assert.equal(log.errorMessage, "Internal operation failed.");
+  assert.equal("stack" in log, false);
+  assert.match(log.stackLocation, /^[A-Za-z0-9_.-]+\.js:\d+:\d+$/);
 });

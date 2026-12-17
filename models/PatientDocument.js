@@ -25,12 +25,11 @@ const patientDocumentSchema = new mongoose.Schema({
 
 patientDocumentSchema.index({ patientId: 1, category: 1, status: 1, uploadedAt: -1 });
 
-patientDocumentSchema.pre("validate", function validateProvider(next) {
+patientDocumentSchema.pre("validate", function validateProvider() {
   const provider = this.storageProvider || (this.storageKey ? "s3" : null);
-  if (provider === "google-drive" && !this.driveFileId) return next(new Error("Google Drive documents require a driveFileId."));
-  if ((provider === "s3" || provider === "legacy-s3") && !this.storageKey) return next(new Error("S3 documents require a storageKey."));
-  if (!provider) return next(new Error("Patient documents require a storage provider."));
-  return next();
+  if (provider === "google-drive" && !this.driveFileId) throw new Error("Google Drive documents require a driveFileId.");
+  if ((provider === "s3" || provider === "legacy-s3") && !this.storageKey) throw new Error("S3 documents require a storageKey.");
+  if (!provider) throw new Error("Patient documents require a storage provider.");
 });
 
 module.exports = mongoose.model("PatientDocument", patientDocumentSchema);

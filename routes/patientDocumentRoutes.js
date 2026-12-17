@@ -70,6 +70,28 @@ function safeErrorCode(error) {
   return "UNCLASSIFIED";
 }
 
+function safeErrorMessage(error) {
+  const message = typeof error?.message === "string" ? error.message : "";
+  if (message === "next is not a function") return message;
+  if (message === "Remote file identifier was not returned.") return "Remote file identifier was not returned.";
+  if (message === "File metadata could not be activated.") return "File metadata could not be activated.";
+  if (error?.name === "ValidationError") return "Schema validation failed.";
+  if (error?.name === "CastError") return "Schema cast failed.";
+  if (error instanceof storage.GoogleDriveConfigurationError) return "Google Drive configuration failed.";
+  if (error instanceof storage.GoogleDriveAuthorizationError) return "Google Drive authorization failed.";
+  if (error instanceof storage.StorageConfigurationError) return "Storage configuration failed.";
+  if (error?.code === "GOOGLE_DRIVE_HTTP_ERROR") return "Google Drive request failed.";
+  if (error?.code === "GOOGLE_DRIVE_NETWORK_ERROR") return "Google Drive network request failed.";
+  return "Internal operation failed.";
+}
+
+function safeStackLocation(error) {
+  const stack = typeof error?.stack === "string" ? error.stack : "";
+  const match = stack.match(/(?:^|\n)\s*at\s+(?:[^()\r\n]*\()?[^()\r\n]*[\\/]?([A-Za-z0-9_.-]+\.js):(\d+):(\d+)/);
+  if (!match) return undefined;
+  return `${match[1]}:${match[2]}:${match[3]}`;
+}
+
 function safeOperation(error, fallback) {
   return SAFE_OPERATIONS.has(error?.operation) ? error.operation : fallback;
 }
@@ -87,9 +109,12 @@ function logUploadFailure({ stage, operation, error, httpStatus }) {
     operation: safeOperation(error, operation),
     errorClass: safeErrorClass(error),
     errorCode: safeErrorCode(error),
+    errorMessage: safeErrorMessage(error),
     httpStatus,
   };
   if (upstreamStatus !== undefined) details.upstreamStatus = upstreamStatus;
+  const stackLocation = safeStackLocation(error);
+  if (stackLocation) details.stackLocation = stackLocation;
   console.error("[Patient file upload]", JSON.stringify(details));
 }
 
