@@ -5,16 +5,19 @@ const DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file";
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
 
 class GoogleDriveConfigurationError extends Error {
-  constructor(message = "Google Drive is not configured.") {
-    super(message);
+  constructor(message = "Google Drive is not configured.", options) {
+    super(message, options);
     this.name = "GoogleDriveConfigurationError";
   }
 }
 
 class GoogleDriveAuthorizationError extends Error {
-  constructor(message = "Google Drive authorization is unavailable.") {
-    super(message);
+  constructor(message = "Google Drive authorization is unavailable.", options = {}) {
+    super(message, options);
     this.name = "GoogleDriveAuthorizationError";
+    if (Number.isInteger(options.status)) this.status = options.status;
+    if (options.code) this.code = options.code;
+    if (options.operation) this.operation = options.operation;
   }
 }
 
@@ -52,8 +55,8 @@ function decryptRefreshToken(value) {
     const decipher = crypto.createDecipheriv("aes-256-gcm", encryptionKey(), Buffer.from(ivText, "base64url"));
     decipher.setAuthTag(Buffer.from(tagText, "base64url"));
     return Buffer.concat([decipher.update(Buffer.from(ciphertextText, "base64url")), decipher.final()]).toString("utf8");
-  } catch {
-    throw new GoogleDriveAuthorizationError("Stored Google Drive authorization is invalid.");
+  } catch (error) {
+    throw new GoogleDriveAuthorizationError("Stored Google Drive authorization is invalid.", { cause: error, operation: "decrypt-refresh-token" });
   }
 }
 
@@ -71,35 +74,44 @@ function authorizationUrl(state) {
   return `https://accounts.google.com/o/oauth2/v2/auth?${params}`;
 }
 
-async function tokenRequest(body) {
+async function tokenRequest(body, operation = "token-request") {
   const response = await fetch(TOKEN_URL, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams(body),
   });
   const payload = await response.json().catch(() => ({}));
-  if (!response.ok || !payload.access_token) throw new GoogleDriveAuthorizationError();
+  if (!response.ok || !payload.access_token) {
+    throw new GoogleDriveAuthorizationError(
+      "Google Drive authorization is unavailable.",
+      {
+        code: response.ok ? "GOOGLE_TOKEN_RESPONSE_INVALID" : "GOOGLE_TOKEN_HTTP_ERROR",
+        status: response.status,
+        operation,
+      },
+    );
+  }
   return payload;
 }
 
 async function exchangeCode(code) {
   const config = getConfig();
-  return tokenRequest({ code, client_id: config.clientId, client_secret: config.clientSecret, redirect_uri: config.redirectUri, grant_type: "authorization_code" });
+  return tokenRequest({ code, client_id: config.clientId, client_secret: config.clientSecret, redirect_uri: config.redirectUri, grant_type: "authorization_code" }, "exchange-code");
 }
 
 async function refreshAccessToken() {
   const config = getConfig();
   const connection = await GoogleDriveConnection.findOne({ provider: "google-drive" }).select("+encryptedRefreshToken").lean();
-  if (!connection) throw new GoogleDriveAuthorizationError("Google Drive is not connected.");
+  if (!connection) throw new GoogleDriveAuthorizationError("Google Drive is not connected.", { operation: "refresh-access-token" });
   try {
-    const payload = await tokenRequest({ refresh_token: decryptRefreshToken(connection.encryptedRefreshToken), client_id: config.clientId, client_secret: config.clientSecret, grant_type: "refresh_token" });
+    const payload = await tokenRequest({ refresh_token: decryptRefreshToken(connection.encryptedRefreshToken), client_id: config.clientId, client_secret: config.clientSecret, grant_type: "refresh_token" }, "refresh-access-token");
     return payload.access_token;
   } catch (error) {
     // A revoked/expired refresh token must not remain advertised as connected.
     await GoogleDriveConnection.deleteOne({ _id: connection._id }).catch(() => {});
     throw error instanceof GoogleDriveAuthorizationError
-      ? new GoogleDriveAuthorizationError("Google Drive authorization expired or was revoked. Reconnect the central account.")
-      : new GoogleDriveAuthorizationError();
+      ? new GoogleDriveAuthorizationError("Google Drive authorization expired or was revoked. Reconnect the central account.", { cause: error, code: error.code, status: error.status, operation: error.operation || "refresh-access-token" })
+      : new GoogleDriveAuthorizationError("Google Drive authorization is unavailable.", { cause: error, operation: "refresh-access-token" });
   }
 }
 

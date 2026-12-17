@@ -35,4 +35,4 @@ async function getPrivateDocument(document) { return providerFor(document) === "
 async function deletePrivateDocument(document) { return providerFor(document) === "google-drive" ? googleDrive.deleteFile(document.driveFileId) : deleteS3(document.storageKey); }
 async function putPrivateDocument({ patientId, category = "document", filename, mimeType, body }) { return googleDrive.uploadFile({ patientId, category, filename, mimeType, body }); }
 
-module.exports = { provider: "google-drive", providerFor, putPrivateDocument, getPrivateDocument, deletePrivateDocument, putS3, ensurePatientFolder: googleDrive.ensurePatientFolder, connectionStatus, StorageConfigurationError, GoogleDriveConfigurationError, GoogleDriveAuthorizationError };
+module.exports = { provider: "google-drive", providerFor, putPrivateDocument, getPrivateDocument, deletePrivateDocument, putS3, ensurePatientFolder: googleDrive.ensurePatientFolder, connectionStatus, StorageConfigurationError, GoogleDriveConfigurationError, GoogleDriveAuthorizationError, GoogleDriveRequestError: googleDrive.GoogleDriveRequestError, GoogleDriveTransportError: googleDrive.GoogleDriveTransportError };

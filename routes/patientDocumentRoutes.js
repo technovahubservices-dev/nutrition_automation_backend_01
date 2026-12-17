@@ -24,6 +24,75 @@ const DOCUMENT_TYPES = new Map([["application/pdf", [".pdf"]], ...IMAGE_TYPES]);
 
 function validId(value) { return mongoose.isObjectIdOrHexString(value); }
 
+const SAFE_OPERATIONS = new Set([
+  "Customer.findById",
+  "Customer.findOneAndUpdate",
+  "Customer.updateOne",
+  "Multer.parse",
+  "PatientDocument.create",
+  "PatientDocument.updateOne",
+  "PatientDocument.find",
+  "PatientDocument.deleteOne",
+  "storage.putPrivateDocument",
+  "storage.deletePrivateDocument",
+  "find-folder",
+  "create-folder",
+  "upload-file",
+  "refresh-access-token",
+  "exchange-code",
+  "decrypt-refresh-token",
+  "token-request",
+  "remote-file-cleanup",
+  "temporary-metadata-cleanup",
+  "lease-release",
+]);
+
+const SAFE_NETWORK_CODES = new Set(["ENOTFOUND", "EAI_AGAIN", "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT"]);
+const SAFE_AUTH_CODES = new Set(["GOOGLE_TOKEN_HTTP_ERROR", "GOOGLE_TOKEN_RESPONSE_INVALID"]);
+const SAFE_UPLOAD_CODES = new Set(["REMOTE_FILE_ID_MISSING", "METADATA_ACTIVATION_FAILED"]);
+
+function safeErrorClass(error) {
+  const value = error?.name || error?.constructor?.name || "Error";
+  return /^[A-Za-z][A-Za-z0-9_]*$/.test(value) ? value : "Error";
+}
+
+function safeErrorCode(error) {
+  if (error instanceof storage.GoogleDriveConfigurationError) return "GOOGLE_DRIVE_CONFIGURATION";
+  if (error instanceof storage.GoogleDriveAuthorizationError) return SAFE_AUTH_CODES.has(error.code) ? error.code : "GOOGLE_DRIVE_AUTHORIZATION";
+  if (error instanceof storage.StorageConfigurationError) return "STORAGE_CONFIGURATION";
+  if (error?.code === "GOOGLE_DRIVE_HTTP_ERROR" || error?.code === "GOOGLE_DRIVE_NETWORK_ERROR") return error.code;
+  if (error?.code === "LIMIT_FILE_SIZE") return "UPLOAD_LIMIT_FILE_SIZE";
+  if (SAFE_UPLOAD_CODES.has(error?.code)) return error.code;
+  if (SAFE_NETWORK_CODES.has(error?.code)) return `NETWORK_${error.code}`;
+  if (error?.name === "ValidationError") return "DATABASE_VALIDATION";
+  if (error?.name === "CastError") return "DATABASE_CAST";
+  if (error?.name === "MongoServerError") return "DATABASE_SERVER";
+  return "UNCLASSIFIED";
+}
+
+function safeOperation(error, fallback) {
+  return SAFE_OPERATIONS.has(error?.operation) ? error.operation : fallback;
+}
+
+function safeUpstreamStatus(error) {
+  const status = Number(error?.status ?? error?.statusCode);
+  return Number.isInteger(status) && status >= 400 && status <= 599 ? status : undefined;
+}
+
+function logUploadFailure({ stage, operation, error, httpStatus }) {
+  const upstreamStatus = safeUpstreamStatus(error);
+  const details = {
+    event: "patient_file_upload_failure",
+    stage,
+    operation: safeOperation(error, operation),
+    errorClass: safeErrorClass(error),
+    errorCode: safeErrorCode(error),
+    httpStatus,
+  };
+  if (upstreamStatus !== undefined) details.upstreamStatus = upstreamStatus;
+  console.error("[Patient file upload]", JSON.stringify(details));
+}
+
 function safeOriginalFilename(value, fallback = "patient-file") {
   const filename = path.basename(String(value || "").replace(/\\/g, "/"))
     .replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 255);
@@ -46,6 +115,38 @@ function signatureMatches(file) {
   if (file.mimetype === "image/png") return bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
   if (file.mimetype === "image/webp") return bytes.length >= 12 && bytes.subarray(0, 4).toString("ascii") === "RIFF" && bytes.subarray(8, 12).toString("ascii") === "WEBP";
   return false;
+}
+
+async function cleanupPreviousProfilePhotos(patientId, documentId) {
+  let previousPhotos;
+  try {
+    previousPhotos = await PatientDocument.find({ patientId, category: "profile-photo", status: "active", _id: { $ne: documentId } }).select("+driveFileId +storageKey").lean();
+  } catch (error) {
+    logUploadFailure({ stage: "previous-photo-query", operation: "PatientDocument.find", error, httpStatus: 201 });
+    return;
+  }
+
+  for (const previous of previousPhotos) {
+    try {
+      await PatientDocument.updateOne({ _id: previous._id, status: "active" }, { $set: { status: "deleting" } });
+    } catch (error) {
+      logUploadFailure({ stage: "previous-photo-mark-deleting", operation: "PatientDocument.updateOne", error, httpStatus: 201 });
+      continue;
+    }
+
+    try {
+      await storage.deletePrivateDocument(previous);
+    } catch (error) {
+      logUploadFailure({ stage: "previous-photo-drive-delete", operation: "storage.deletePrivateDocument", error, httpStatus: 201 });
+      continue;
+    }
+
+    try {
+      await PatientDocument.deleteOne({ _id: previous._id, status: "deleting" });
+    } catch (error) {
+      logUploadFailure({ stage: "previous-photo-metadata-delete", operation: "PatientDocument.deleteOne", error, httpStatus: 201 });
+    }
+  }
 }
 
 function uploadMiddleware(allowedTypes, maxBytes) {
@@ -81,13 +182,18 @@ async function uploadFile(req, res, category, allowedTypes, maxBytes) {
   if (!validId(patientId)) return res.status(400).json({ message: "Invalid patient ID." });
   try {
     if (!await findPatient(patientId)) return res.status(404).json({ message: "Patient not found." });
-  } catch { return res.status(500).json({ message: "Could not verify the patient." }); }
+  } catch (error) {
+    logUploadFailure({ stage: "patient-lookup", operation: "Customer.findById", error, httpStatus: 500 });
+    return res.status(500).json({ message: "Could not verify the patient." });
+  }
   if (!req.is("multipart/form-data")) return res.status(415).json({ message: "Upload one file using multipart/form-data." });
 
   try {
     await new Promise((resolve, reject) => uploadMiddleware(allowedTypes, maxBytes)(req, res, error => error ? reject(error) : resolve()));
   } catch (error) {
-    if (error.code === "LIMIT_FILE_SIZE") return res.status(413).json({ message: `Files must be ${Math.floor(maxBytes / (1024 * 1024))} MiB or less.` });
+    const httpStatus = error.code === "LIMIT_FILE_SIZE" ? 413 : 400;
+    logUploadFailure({ stage: "upload-middleware", operation: "Multer.parse", error, httpStatus });
+    if (error.code === "LIMIT_FILE_SIZE") return res.status(httpStatus).json({ message: `Files must be ${Math.floor(maxBytes / (1024 * 1024))} MiB or less.` });
     return res.status(400).json({ message: "Invalid file upload." });
   }
   if (!req.file) return res.status(415).json({ message: "Select a supported file." });
@@ -99,35 +205,75 @@ async function uploadFile(req, res, category, allowedTypes, maxBytes) {
   let leased = false;
   let metadataCreated = false;
   let remoteFile;
+  let metadataActivated = false;
+  let stage = "lease-acquire";
+  let operation = "Customer.findOneAndUpdate";
   try {
+    stage = "lease-acquire";
+    operation = "Customer.findOneAndUpdate";
     leased = await acquireUploadLease(patientId, operationToken);
     if (!leased) return res.status(409).json({ message: "Patient files are being changed or deleted. Try again shortly." });
+
+    stage = "metadata-create";
+    operation = "PatientDocument.create";
     await PatientDocument.create({ _id: documentId, patientId, category, originalFilename: safeOriginalFilename(req.file.originalname, category === "profile-photo" ? "profile-photo" : "patient-file"), storageProvider: "google-drive", driveFileId, mimeType: req.file.mimetype, fileSize: req.file.size, uploadedAt: new Date(), uploadedBy: req.admin?.adminId || null, status: "uploading", uploadStartedAt: new Date() });
     metadataCreated = true;
+
+    stage = "storage-upload";
+    operation = "storage.putPrivateDocument";
     remoteFile = await storage.putPrivateDocument({ patientId, category, filename: safeOriginalFilename(req.file.originalname), mimeType: req.file.mimetype, body: req.file.buffer });
+
+    if (!remoteFile?.id) {
+      const error = new Error("Remote file identifier was not returned.");
+      error.code = "REMOTE_FILE_ID_MISSING";
+      throw error;
+    }
+
+    stage = "metadata-activation";
+    operation = "PatientDocument.updateOne";
     const promoted = await PatientDocument.updateOne({ _id: documentId, patientId, status: "uploading" }, { $set: { status: "active", driveFileId: remoteFile.id }, $unset: { uploadStartedAt: "" } });
-    if (promoted.matchedCount !== 1) throw new Error("File metadata could not be activated.");
+    if (promoted.matchedCount !== 1) {
+      const error = new Error("File metadata could not be activated.");
+      error.code = "METADATA_ACTIVATION_FAILED";
+      throw error;
+    }
+    metadataActivated = true;
+
     if (category === "profile-photo") {
-      const previousPhotos = await PatientDocument.find({ patientId, category, status: "active", _id: { $ne: documentId } }).select("+driveFileId +storageKey").lean();
-      for (const previous of previousPhotos) {
-        await PatientDocument.updateOne({ _id: previous._id, status: "active" }, { $set: { status: "deleting" } });
-        try {
-          await storage.deletePrivateDocument(previous);
-          await PatientDocument.deleteOne({ _id: previous._id, status: "deleting" });
-        } catch {
-          // Keep the old row hidden and retryable through the cleanup worker.
-        }
-      }
+      await cleanupPreviousProfilePhotos(patientId, documentId);
     }
     const file = { _id: documentId, patientId, category, originalFilename: safeOriginalFilename(req.file.originalname), storageProvider: "google-drive", driveFileId: remoteFile.id, mimeType: req.file.mimetype, fileSize: req.file.size, uploadedAt: new Date(), uploadedBy: req.admin?.adminId || null };
     return res.status(201).json({ file: metadata(file), ...(category === "document" ? { document: metadata(file) } : { photo: metadata(file) }) });
   } catch (error) {
-    if (remoteFile?.id) await storage.deletePrivateDocument({ storageProvider: "google-drive", driveFileId: remoteFile.id }).catch(() => {});
-    if (metadataCreated) await PatientDocument.deleteOne({ _id: documentId, patientId, status: "uploading" }).catch(() => {});
-    if (error instanceof storage.GoogleDriveConfigurationError) return res.status(503).json({ message: "Google Drive is not connected. An administrator must authorize secure file storage." });
-    if (error instanceof storage.GoogleDriveAuthorizationError) return res.status(503).json({ message: "Google Drive authorization has expired or was revoked." });
-    return res.status(502).json({ message: "Could not securely store the file." });
-  } finally { if (leased) await releaseUploadLease(patientId, operationToken).catch(() => {}); }
+    const httpStatus = error instanceof storage.GoogleDriveConfigurationError || error instanceof storage.GoogleDriveAuthorizationError ? 503 : 502;
+    logUploadFailure({ stage, operation, error, httpStatus });
+
+    if (remoteFile?.id && !metadataActivated) {
+      try {
+        await storage.deletePrivateDocument({ storageProvider: "google-drive", driveFileId: remoteFile.id });
+      } catch (cleanupError) {
+        logUploadFailure({ stage: "failed-upload-drive-cleanup", operation: "remote-file-cleanup", error: cleanupError, httpStatus });
+      }
+    }
+    if (metadataCreated && !metadataActivated) {
+      try {
+        await PatientDocument.deleteOne({ _id: documentId, patientId, status: "uploading" });
+      } catch (cleanupError) {
+        logUploadFailure({ stage: "failed-upload-metadata-cleanup", operation: "temporary-metadata-cleanup", error: cleanupError, httpStatus });
+      }
+    }
+    if (error instanceof storage.GoogleDriveConfigurationError) return res.status(httpStatus).json({ message: "Google Drive is not connected. An administrator must authorize secure file storage." });
+    if (error instanceof storage.GoogleDriveAuthorizationError) return res.status(httpStatus).json({ message: "Google Drive authorization has expired or was revoked." });
+    return res.status(httpStatus).json({ message: "Could not securely store the file." });
+  } finally {
+    if (leased) {
+      try {
+        await releaseUploadLease(patientId, operationToken);
+      } catch (error) {
+        logUploadFailure({ stage: "lease-release", operation: "lease-release", error, httpStatus: metadataActivated ? 201 : 502 });
+      }
+    }
+  }
 }
 
 router.get("/", async (req, res) => {
