@@ -7,13 +7,13 @@ const googleDriveConnectionSchema = new mongoose.Schema({
   encryptedRefreshToken: { type: String, required: true, select: false },
   accountEmail: { type: String, default: null, maxlength: 320 },
   scopes: { type: [String], default: [] },
+  authorizationStatus: { type: String, enum: ["connected", "reauthorization-required"], default: "connected" },
   connectedAt: { type: Date, default: Date.now },
   updatedAt: { type: Date, default: Date.now },
 }, { timestamps: false });
 
-googleDriveConnectionSchema.pre("save", function updateTimestamp(next) {
+googleDriveConnectionSchema.pre("save", function updateTimestamp() {
   this.updatedAt = new Date();
-  next();
 });
 
 module.exports = mongoose.model("GoogleDriveConnection", googleDriveConnectionSchema);

@@ -1,6 +1,6 @@
 const { randomUUID } = require("node:crypto");
 const { Readable } = require("node:stream");
-const { GoogleDriveConfigurationError, GoogleDriveAuthorizationError, refreshAccessToken, getConfig } = require("./googleDriveAuth");
+const { GoogleDriveConfigurationError, GoogleDriveAuthorizationError, refreshAccessToken, clearAccessTokenCache, getConfig } = require("./googleDriveAuth");
 
 const FOLDER_MIME = "application/vnd.google-apps.folder";
 const DRIVE_API = "https://www.googleapis.com/drive/v3/files";
@@ -29,18 +29,29 @@ class GoogleDriveTransportError extends Error {
 function escapeQuery(value) { return String(value).replace(/\\/g, "\\\\").replace(/'/g, "\\'"); }
 
 async function driveRequest(url, options = {}, operation = "drive-request") {
+  const requestWithToken = async token => {
+    try {
+      return await fetch(url, { ...options, headers: { ...(options.headers || {}), Authorization: `Bearer ${token}` } });
+    } catch (error) {
+      throw new GoogleDriveTransportError(operation, error);
+    }
+  };
+
   let token;
   try { token = await refreshAccessToken(); } catch (error) {
     if (error instanceof GoogleDriveConfigurationError || error instanceof GoogleDriveAuthorizationError) throw error;
     throw new GoogleDriveAuthorizationError("Google Drive authorization is unavailable.", { cause: error, operation: "refresh-access-token" });
   }
-  let response;
-  try {
-    response = await fetch(url, { ...options, headers: { ...(options.headers || {}), Authorization: `Bearer ${token}` } });
-  } catch (error) {
-    throw new GoogleDriveTransportError(operation, error);
+  let response = await requestWithToken(token);
+  if (response.status === 401) {
+    clearAccessTokenCache();
+    try { token = await refreshAccessToken({ force: true }); } catch (error) {
+      if (error instanceof GoogleDriveConfigurationError || error instanceof GoogleDriveAuthorizationError) throw error;
+      throw new GoogleDriveAuthorizationError("Google Drive authorization is unavailable.", { cause: error, operation: "refresh-access-token" });
+    }
+    response = await requestWithToken(token);
+    if (response.status === 401) throw new GoogleDriveAuthorizationError("Google Drive authorization expired or was revoked.", { operation });
   }
-  if (response.status === 401) throw new GoogleDriveAuthorizationError("Google Drive authorization expired or was revoked.", { operation });
   return response;
 }
 

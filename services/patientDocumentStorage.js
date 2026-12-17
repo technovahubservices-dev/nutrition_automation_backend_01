@@ -1,6 +1,6 @@
 const { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } = require("@aws-sdk/client-s3");
 const googleDrive = require("./googleDriveService");
-const { GoogleDriveConfigurationError, GoogleDriveAuthorizationError, connectionStatus } = require("./googleDriveAuth");
+const { GoogleDriveConfigurationError, GoogleDriveAuthorizationError, GoogleDriveAccountMismatchError, connectionStatus } = require("./googleDriveAuth");
 
 class StorageConfigurationError extends Error {
   constructor(message = "Private patient document storage is not configured.") { super(message); this.name = "StorageConfigurationError"; }
@@ -35,4 +35,4 @@ async function getPrivateDocument(document) { return providerFor(document) === "
 async function deletePrivateDocument(document) { return providerFor(document) === "google-drive" ? googleDrive.deleteFile(document.driveFileId) : deleteS3(document.storageKey); }
 async function putPrivateDocument({ patientId, category = "document", filename, mimeType, body }) { return googleDrive.uploadFile({ patientId, category, filename, mimeType, body }); }
 
-module.exports = { provider: "google-drive", providerFor, putPrivateDocument, getPrivateDocument, deletePrivateDocument, putS3, ensurePatientFolder: googleDrive.ensurePatientFolder, connectionStatus, StorageConfigurationError, GoogleDriveConfigurationError, GoogleDriveAuthorizationError, GoogleDriveRequestError: googleDrive.GoogleDriveRequestError, GoogleDriveTransportError: googleDrive.GoogleDriveTransportError };
+module.exports = { provider: "google-drive", providerFor, putPrivateDocument, getPrivateDocument, deletePrivateDocument, putS3, ensurePatientFolder: googleDrive.ensurePatientFolder, connectionStatus, StorageConfigurationError, GoogleDriveConfigurationError, GoogleDriveAuthorizationError, GoogleDriveAccountMismatchError, GoogleDriveRequestError: googleDrive.GoogleDriveRequestError, GoogleDriveTransportError: googleDrive.GoogleDriveTransportError };
